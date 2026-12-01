@@ -35,6 +35,10 @@ npm run deploy:production
 
 開いたWeb受信箱にはDurable Object WebSocketで新着が届きます。タブを閉じた状態でも届くWeb Pushは、VAPID鍵をCloudflare secretとして登録してから追加します。秘密鍵やトークンはGitへ入れません。
 
+Web Push opens the receiver inbox. Each receiver can register up to four browser Push channels. The Worker also checks the provider before using an existing subscription. Each pairing retains up to 64 pending and 256 total unexpired deliveries, subject to a 1 MiB queue budget. Public API POST bodies are limited to 32 KiB.
+
+Deploy connector changes after distributing the extension version that accepts direct Chrome runtime messages from `https://qr.snkisk.com`. Configure `APPROVED_CHROME_EXTENSION_ID` from the verified Chrome Web Store listing or managed distribution. Connector linking fails closed when the binding is missing. Keep the test ID confined to the local integration setup.
+
 Webの編集元は [web/README.md](web/README.md) のTypeScriptです。`notification-state.ts`・`app.ts`・`service-worker.ts` を編集し、`npm run build:web` はstrict型検査後に同名の `public/*.js` を生成します。型エラー時は該当projectのemitを拒否します。test前とWranglerのcustom buildからも呼びます。配布JSは生成物として扱い、既存の配布URL・表示・操作・状態判定・public assetsを保持します。custom buildの設定は [Cloudflare公式仕様](https://developers.cloudflare.com/workers/wrangler/configuration/#custom-builds) と使用中のWrangler schemaで確認しています。
 
 通知状態とWeb受信箱の既存テストは `test/notification-state.test.ts` と `test/web-receiver.test.ts` をstrict型検査します。`test/web-receiver-fixtures.d.ts` は固定service-workerを評価する代替Cache・Fetch・通知イベントの使用範囲だけで、実ブラウザーAPIの完全実装や製品入力検証ではありません。`test/notification-state-contract.d.ts` は配布 `public/notification-state.js` を読むテスト用のexport契約で、無視される追加引数も既存どおり扱います。実装の編集元は前述の `web/notification-state.ts` です。

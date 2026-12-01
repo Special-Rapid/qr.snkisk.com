@@ -27,6 +27,15 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   handleMessage(message).then(sendResponse, (error) => sendResponse({ ok: false, error: messageFor(error) }));
   return true;
 });
+chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
+  if (sender.origin !== API_ORIGIN || sender.frameId !== 0 || sender.id
+    || (message as MessageProjection | null)?.type !== "connector.claim") return false;
+  claimConnector(message as MessageProjection).then(
+    () => sendResponse({ ok: true }),
+    (error) => sendResponse({ ok: false, error: messageFor(error) })
+  );
+  return true;
+});
 if (typeof self !== "undefined") self.addEventListener("push", (event) => { event.waitUntil(handlePush(event)); });
 
 async function handleMessage(message: unknown) {
@@ -45,6 +54,7 @@ async function claimConnector(message: MessageProjection) {
   if (!subscription) subscription = await globalThis.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64UrlToUint8Array(publicKey) });
   const { connector } = await api("/api/v1/connector-links/claim", { method: "POST", body: { token, extensionId, subscription: subscription.toJSON() } }) as ResponseProjection;
   await chrome.storage.local.set({ [CONNECTOR_KEY]: connector });
+  clearSocket();
   await connect();
   return state();
 }

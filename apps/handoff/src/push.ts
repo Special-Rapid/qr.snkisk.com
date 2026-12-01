@@ -17,6 +17,17 @@ export type PushResult = { sent: true } | { sent: false; expired?: boolean };
 export type DeliveryChannel = PushSubscriptionRecord & { kind: "web_push" | "extension_push" };
 type PushClient = Pick<typeof webpush, "sendNotification">;
 
+export function approvedPushEndpoint(endpoint: string): boolean {
+  if (endpoint.length > 4096) return false;
+  const url = URL.parse(endpoint);
+  if (!url || url.protocol !== "https:" || url.username || url.password || url.port || url.hash) return false;
+  const { hostname, pathname } = url;
+  return (hostname === "fcm.googleapis.com" && pathname.startsWith("/fcm/send/"))
+    || (hostname === "updates.push.services.mozilla.com" && pathname.startsWith("/wpush/"))
+    || hostname.endsWith(".push.apple.com")
+    || hostname.endsWith(".notify.windows.com");
+}
+
 export function canSendPush(config: VapidConfig) {
   return Boolean(config.publicKey && config.privateKey && config.subject);
 }
@@ -38,6 +49,7 @@ export async function deliverHandoffPush(channels: DeliveryChannel[], send: (cha
 
 export function createHandoffPushSender(client: PushClient = webpush) {
   return async (subscription: PushSubscriptionRecord, config: VapidConfig, eventId: string, code: string): Promise<PushResult> => {
+    if (!approvedPushEndpoint(subscription.endpoint)) return { sent: false, expired: true };
     if (!canSendPush(config)) return { sent: false };
     try {
       await client.sendNotification(
