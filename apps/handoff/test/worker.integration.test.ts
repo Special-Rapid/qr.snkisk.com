@@ -1,5 +1,6 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
+import worker from '../src/index';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
@@ -227,12 +228,38 @@ describe('handoff Worker integration', () => {
     await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
-    const legacy = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
-    expect(legacy.status).toBe(400);
-    const foreign = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
-    expect(foreign.status).toBe(403);
-    const linked = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
-    const { token } = await linked.json<{ token: string }>();
+    const direct = env.CONNECTOR_RUNTIME_V2 === 'true';
+    const createLink = (selectedId: string, delivery?: string) => api(`/api/v1/pairs/${web.code}/connector-link`, {
+      method: 'POST',
+      body: JSON.stringify({ extensionId: selectedId, delivery }),
+      headers: { 'content-type': 'application/json', cookie: webCookie! },
+    });
+    if (direct) {
+      expect((await createLink(extensionId)).status).toBe(400);
+      expect((await createLink('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'chrome-runtime')).status).toBe(403);
+      const beforeSwitch = await worker.fetch(new Request(`https://qr.test/api/v1/pairs/${web.code}/connector-link`, {
+        method: 'POST',
+        body: JSON.stringify({ extensionId }),
+        headers: { 'content-type': 'application/json', cookie: webCookie! },
+      }), { ...env, CONNECTOR_RUNTIME_V2: 'false' } as Parameters<typeof worker.fetch>[1]);
+      expect(beforeSwitch.status).toBe(200);
+      const { token: previousToken } = await beforeSwitch.json<{ token: string }>();
+      const previousLink = await api('/api/v1/connector-links/claim', {
+        method: 'POST',
+        body: JSON.stringify({
+          token: previousToken,
+          extensionId,
+          subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/test', keys: { p256dh: 'key', auth: 'auth' } },
+        }),
+        headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` },
+      });
+      expect(previousLink.status).toBe(410);
+    }
+    const linked = await createLink(extensionId, direct ? 'chrome-runtime' : undefined);
+    expect(linked.status).toBe(200);
+    const { token, delivery } = await linked.json<{ token: string; delivery: string }>();
+    expect(delivery).toBe(direct ? 'chrome-runtime' : 'page-bridge');
+    expect(token.startsWith('runtime.')).toBe(direct);
     const connectorClaim = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(connectorClaim.status).toBe(201);
     const connector = await connectorClaim.json<{ connector: { id: string; token: string; code: string } }>();

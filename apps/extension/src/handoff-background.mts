@@ -30,7 +30,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 chrome.runtime.onMessageExternal.addListener((message, sender, sendResponse) => {
   if (sender.origin !== API_ORIGIN || sender.frameId !== 0 || sender.id
     || (message as MessageProjection | null)?.type !== "connector.claim") return false;
-  claimConnector(message as MessageProjection).then(
+  claimConnector(message as MessageProjection, true).then(
     () => sendResponse({ ok: true }),
     (error) => sendResponse({ ok: false, error: messageFor(error) })
   );
@@ -45,10 +45,10 @@ async function handleMessage(message: unknown) {
   throw new Error("request_failed");
 }
 
-async function claimConnector(message: MessageProjection) {
+async function claimConnector(message: MessageProjection, direct = false) {
   const token = typeof message.token === "string" ? message.token : "";
   const extensionId = typeof message.extensionId === "string" ? message.extensionId : "";
-  if (!token || extensionId !== chrome.runtime.id) throw new Error("link_expired");
+  if (!token || extensionId !== chrome.runtime.id || token.startsWith("runtime.") !== direct) throw new Error("link_expired");
   const { publicKey } = await api("/api/v1/vapid-public-key") as ResponseProjection;
   let subscription = await globalThis.registration.pushManager.getSubscription();
   if (!subscription) subscription = await globalThis.registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64UrlToUint8Array(publicKey) });

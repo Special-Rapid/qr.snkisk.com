@@ -7,6 +7,7 @@ type Env = {
   DB: D1Database;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
   APPROVED_CHROME_EXTENSION_ID?: string;
+  CONNECTOR_RUNTIME_V2?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -62,6 +63,15 @@ const MAX_HANDOFF_QUEUE_BYTES = 1024 * 1024;
 const MAX_WEB_PUSH_CHANNELS = 4;
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+// null preserves legacy compatibility; an invalid configured ID in strict
+// mode matches no extension.
+function approvedConnectorExtension(env: Env): string | null {
+  if (env.CONNECTOR_RUNTIME_V2 !== "true") return null;
+  const extensionId = env.APPROVED_CHROME_EXTENSION_ID ?? "";
+  return isExtensionId(extensionId) ? extensionId : "";
+}
+
 
 export class PairingRoom extends DurableObject<Env> {
   private readonly sessionKey = "pair-session";
@@ -242,7 +252,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id, this.env.APPROVED_CHROME_EXTENSION_ID ?? "").first<{ id: string; token_hash: string }>();
+      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>();
       if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     } else {
       const token = request.headers.get("x-qr-web-token") ?? "";
@@ -295,7 +305,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id, this.env.APPROVED_CHROME_EXTENSION_ID ?? "").first<{ id: string; token_hash: string }>() : null;
+      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>() : null;
       if (!session || session.status !== "paired" || !connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
       const requestedEventId = new URL(request.url).searchParams.get("event");
       const events = (await this.getEvents()).filter((event) => event.expiresAt > Date.now());
@@ -337,7 +347,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     const token = request.headers.get("x-qr-connector-token") ?? "";
     if (!session || session.status !== "paired" || !connectorId || !token) return json({ error: "unauthorized" }, 401);
-    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id, this.env.APPROVED_CHROME_EXTENSION_ID ?? "").first<ConnectorRecord>();
+    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<ConnectorRecord>();
     if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -350,20 +360,19 @@ export class PairingRoom extends DurableObject<Env> {
 
   private async getActiveConnectorSockets(receiverId: string) {
     const sockets = this.ctx.getWebSockets("connector");
-    const extensionId = this.env.APPROVED_CHROME_EXTENSION_ID;
-    if (!sockets.length || !extensionId) return [];
-    const connector = await this.env.DB.prepare(
-      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL"
-    ).bind(receiverId, extensionId).first<{ id: string }>();
-    if (!connector) return [];
+    if (!sockets.length) return [];
+    const connectors = await this.env.DB.prepare(
+      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL"
+    ).bind(receiverId, approvedConnectorExtension(this.env)).all<{ id: string }>();
+    const active = new Set(connectors.results.map((connector) => connector.id));
     return sockets.filter((socket) => {
       const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
-      return attachment?.role === "connector" && attachment.connectorId === connector.id;
+      return attachment?.role === "connector" && active.has(attachment.connectorId);
     });
   }
 
   private async dispatchHandoffPush(receiverId: string, code: string, eventId: string) {
-    const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id = ? AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC LIMIT ?").bind(receiverId, this.env.APPROVED_CHROME_EXTENSION_ID ?? "", MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
+    const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
       (channel) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, eventId, code),
@@ -638,24 +647,28 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
   if (!membership) return json({ error: "unauthorized" }, 401);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const extensionId = typeof body?.extensionId === "string" ? body.extensionId : "";
-  if (!isExtensionId(extensionId) || body?.delivery !== CONNECTOR_LINK_PROTOCOL) return json({ error: "invalid_extension" }, 400);
-  if (extensionId !== env.APPROVED_CHROME_EXTENSION_ID) return json({ error: "unapproved_extension" }, 403);
-  const token = CONNECTOR_LINK_PREFIX + createOpaqueToken();
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (!isExtensionId(extensionId) || (direct && body?.delivery !== CONNECTOR_LINK_PROTOCOL)) {
+    return json({ error: "invalid_extension" }, 400);
+  }
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  const token = (direct ? CONNECTOR_LINK_PREFIX : "") + createOpaqueToken();
   const now = Date.now();
   await env.DB.prepare("INSERT INTO connector_link_tokens (token_hash, receiver_id, pairing_id, extension_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
-  return json({ token, expiresAt: now + CONNECTOR_LINK_TTL_MS });
+  return json({ token, delivery: direct ? CONNECTOR_LINK_PROTOCOL : "page-bridge", expiresAt: now + CONNECTOR_LINK_TTL_MS });
 }
 
 async function connectorStatus(env: Env, code: string, webToken: string) {
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId, env.APPROVED_CHROME_EXTENSION_ID ?? "").first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
+  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId, approvedConnectorExtension(env)).first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
   return json({ connector: connector ? { id: connector.id, extensionId: connector.extension_id, label: connector.label, createdAt: connector.created_at, lastSeenAt: connector.last_seen_at } : null });
 }
 
 async function connectorHealth(env: Env, code: string, connectorId: string, token: string) {
   if (!connectorId || !token) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.extension_id = ? AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), env.APPROVED_CHROME_EXTENSION_ID ?? "", code).first<{ id: string }>();
+  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), approvedConnectorExtension(env), code).first<{ id: string }>();
   return connector ? json({ status: "active" }) : json({ error: "unauthorized" }, 401);
 }
 
@@ -681,8 +694,10 @@ async function claimExtensionConnector(request: Request, env: Env) {
   const token = typeof body?.token === "string" ? body.token : "";
   const subscription = parsePushSubscription(body?.subscription);
   if (!extensionId || !token || !subscription || body?.extensionId !== extensionId) return json({ error: "unauthorized" }, 401);
-  if (extensionId !== env.APPROVED_CHROME_EXTENSION_ID) return json({ error: "unapproved_extension" }, 403);
-  if (!token.startsWith(CONNECTOR_LINK_PREFIX)) return json({ error: "link_expired" }, 410);
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  if (direct !== token.startsWith(CONNECTOR_LINK_PREFIX)) return json({ error: "link_expired" }, 410);
   const now = Date.now();
   const tokenHash = await hashToken(token);
   const eligibleLink = "SELECT t.receiver_id, t.pairing_id FROM connector_link_tokens t JOIN pairings p ON p.id = t.pairing_id JOIN receivers r ON r.id = t.receiver_id WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND t.extension_id = ?3 AND t.used_at IS NULL AND p.revoked_at IS NULL AND r.revoked_at IS NULL";
