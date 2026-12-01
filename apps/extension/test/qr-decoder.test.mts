@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import QRCode from "qrcode";
 import { PNG } from "pngjs";
-import { decodeImageData } from "../src/qr-decoder.ts";
+import { decodeImageData, decodeImageFile, imageDimensions } from "../src/qr-decoder.ts";
 import { toSafeHttpUrl } from "../src/safe-url.ts";
 
 async function rasterize(value: string) {
@@ -10,6 +10,15 @@ async function rasterize(value: string) {
   const png = PNG.sync.read(Buffer.from(dataUrl.split(",")[1], "base64"));
   return png;
 }
+
+test("rejects an out-of-budget import before using browser image APIs", async () => {
+  const dataUrl = await QRCode.toDataURL("fixture", { errorCorrectionLevel: "H", margin: 2, width: 120 });
+  const png = Buffer.from(dataUrl.split(",")[1], "base64");
+  assert.deepEqual(imageDimensions(png), { width: 120, height: 120 });
+  png.writeUInt32BE(100_000, 16);
+  await assert.rejects(decodeImageFile(new File([png], "large.png", { type: "image/png" })), /image_dimensions_unsupported/);
+  await assert.rejects(decodeImageFile(new File([], "empty.png", { type: "image/png" })), /image_size_unsupported/);
+});
 
 test("decodes a generated QR code without camera input", async () => {
   const expected = "https://example.com/camera-free";
