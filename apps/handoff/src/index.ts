@@ -209,11 +209,25 @@ export class PairingRoom extends DurableObject<Env> {
     if ("error" in saved) return json({ error: saved.error }, saved.status);
     const { session, events } = saved;
     await this.scheduleAlarm(session, events);
-    const route = handoffDeliveryRoute({ web: this.ctx.getWebSockets("web").length, connector: this.ctx.getWebSockets("connector").length });
+    const webCount = this.ctx.getWebSockets("web").length;
+    const connectorSockets = webCount > 0
+      ? []
+      : await this.getActiveConnectorSockets(session.web.id).catch(() => []);
+    const route = handoffDeliveryRoute({ web: webCount, connector: connectorSockets.length });
     if (route === "web") {
       this.broadcast({ type: "handoff", event: publicEvent(event) }, "web");
     } else if (route === "connector") {
-      this.broadcast({ type: "handoff", eventId: event.id }, "connector");
+      const message = JSON.stringify({ type: "handoff", eventId: event.id });
+      let sent = false;
+      for (const socket of connectorSockets) {
+        try {
+          socket.send(message);
+          sent = true;
+        } catch {
+          socket.close(1001, "socket unavailable");
+        }
+      }
+      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
     } else {
       this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
     }
@@ -332,6 +346,20 @@ export class PairingRoom extends DurableObject<Env> {
     server.send(JSON.stringify({ type: "state", status: session.status }));
     const protocol = request.headers.get("sec-websocket-protocol")?.split(",").map((value) => value.trim()).find((value) => value.startsWith(CONNECTOR_PROTOCOL_PREFIX));
     return new Response(null, { status: 101, headers: protocol ? { "sec-websocket-protocol": protocol } : undefined, webSocket: client });
+  }
+
+  private async getActiveConnectorSockets(receiverId: string) {
+    const sockets = this.ctx.getWebSockets("connector");
+    const extensionId = this.env.APPROVED_CHROME_EXTENSION_ID;
+    if (!sockets.length || !extensionId) return [];
+    const connector = await this.env.DB.prepare(
+      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL"
+    ).bind(receiverId, extensionId).first<{ id: string }>();
+    if (!connector) return [];
+    return sockets.filter((socket) => {
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      return attachment?.role === "connector" && attachment.connectorId === connector.id;
+    });
   }
 
   private async dispatchHandoffPush(receiverId: string, code: string, eventId: string) {
