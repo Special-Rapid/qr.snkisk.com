@@ -205,13 +205,15 @@ export class PairingRoom extends DurableObject<Env> {
       const receiver = body.role === "web" ? current?.web : current?.mobile;
       if (!current || receiver?.id !== authenticated.id) return null;
       if (current.status === "paired") return current;
-      if (current.status !== "pending" || (!current.persistingPair && current.expiresAt <= Date.now())) return null;
+      const now = Date.now();
+      if (current.status !== "pending" || (!current.persistingPair && current.expiresAt <= now)) return null;
+      if (!current.persistingPair && (current.pairRetryAt ?? 0) > now) return current;
 
       receiver.confirmed = true;
       if (current.web.confirmed && current.mobile?.confirmed && !current.persistingPair) {
         current.persistingPair = true;
-        current.pairRetryCount = 0;
-        current.pairRetryAt = Date.now();
+        current.pairRetryCount ??= 0;
+        current.pairRetryAt = now;
         await transaction.setAlarm(current.pairRetryAt + PAIR_PERSIST_RETRY_MS);
       }
       await transaction.put(this.sessionKey, current);
@@ -219,6 +221,9 @@ export class PairingRoom extends DurableObject<Env> {
     });
     if (!session) return json({ error: "expired" }, 410);
     if (!session.persistingPair) {
+      if (session.status === "pending" && session.pairRetryAt !== undefined) {
+        return json({ error: "pair_limit_or_unavailable" }, 409);
+      }
       return json({ status: session.status, phrase: session.phrase, peerConfirmed: session.web.confirmed && session.mobile?.confirmed });
     }
     try {
@@ -270,11 +275,16 @@ export class PairingRoom extends DurableObject<Env> {
       if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id) return { session: null, notify: false };
       if (current.status !== "pending" || !current.persistingPair) return { session: current, notify: false };
       delete current.persistingPair;
-      delete current.pairRetryCount;
-      delete current.pairRetryAt;
-      current.status = persisted ? "paired" : current.expiresAt <= Date.now() ? "expired" : "pending";
-      if (current.status === "pending") await transaction.setAlarm(current.expiresAt);
-      else await transaction.deleteAlarm();
+      const now = Date.now();
+      current.status = persisted ? "paired" : current.expiresAt <= now ? "expired" : "pending";
+      if (current.status === "pending") {
+        current.pairRetryAt = Math.max(current.pairRetryAt ?? 0, now + PAIR_PERSIST_RETRY_MS);
+        await transaction.setAlarm(current.expiresAt);
+      } else {
+        delete current.pairRetryCount;
+        delete current.pairRetryAt;
+        await transaction.deleteAlarm();
+      }
       await transaction.put(this.sessionKey, current);
       return { session: current, notify: persisted };
     });

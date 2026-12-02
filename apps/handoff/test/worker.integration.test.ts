@@ -129,6 +129,29 @@ describe('handoff Worker integration', () => {
     await expect(tooMany.json()).resolves.toEqual({ error: 'pair_limit_exceeded' });
     const devices = await api('/api/v1/mobile/devices', { headers: { authorization } });
     await expect(devices.json()).resolves.toMatchObject({ deviceCount: 21 });
+
+    const room = env.PAIR_DO.getByName(`pair:${rejected.code}`);
+    const waiting = await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<{ pairRetryAt: number; pairRetryCount: number; expiresAt: number }>('pair-session');
+      expect(await state.storage.getAlarm()).toBe(session?.expiresAt);
+      return session;
+    });
+    expect(waiting?.pairRetryAt).toBeGreaterThan(Date.now());
+
+    // Simulate two existing paired devices freeing their slots while the confirmation is waiting.
+    await env.DB.prepare("UPDATE pairings SET revoked_at = ? WHERE id IN ('legacy-pair', 'seeded-pair-0')").bind(now).run();
+    const retry = await confirmMobile(rejected.code);
+    expect(retry.status).toBe(409);
+    await expect(retry.json()).resolves.toEqual({ error: 'pair_limit_or_unavailable' });
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(rejected.code).first()).toBeNull();
+
+    await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      expect(session).toMatchObject({ pairRetryAt: waiting?.pairRetryAt, pairRetryCount: waiting?.pairRetryCount });
+      await state.storage.put('pair-session', { ...session, pairRetryAt: 0 });
+    });
+    const resumed = await confirmMobile(rejected.code);
+    await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
   });
 
   it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
