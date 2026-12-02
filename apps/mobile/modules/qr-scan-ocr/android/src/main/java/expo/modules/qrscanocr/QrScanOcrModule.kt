@@ -2,6 +2,7 @@ package expo.modules.qrscanocr
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.File
 import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
@@ -115,6 +116,12 @@ class QrScanOcrModule : Module() {
 
   private fun loadUprightBitmap(uri: Uri): Bitmap {
     val path = uri.path ?: throw IllegalArgumentException("The captured image path is unavailable")
+    require(File(path).length() in 1L..(24L * 1024 * 1024)) { "The captured image is too large or unavailable" }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(path, bounds)
+    require(bounds.outWidth > 0 && bounds.outHeight > 0 && bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000L) {
+      "The captured image dimensions are unsupported"
+    }
     val source = BitmapFactory.decodeFile(path) ?: throw IllegalArgumentException("The captured image could not be read")
     val orientation = ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
     val matrix = Matrix()
