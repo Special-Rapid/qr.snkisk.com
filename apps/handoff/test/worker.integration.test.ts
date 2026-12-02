@@ -15,6 +15,12 @@ const schema = `
 beforeEach(async () => {
   await env.DB.exec(schema);
   await env.DB.exec('DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers;');
+  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown']) {
+    const limiter = env.PAIR_DO.getByName(key);
+    await runInDurableObject(limiter, async (_room, state) => {
+      await state.storage.delete('attempts');
+    });
+  }
 });
 
 async function api(path: string, init: RequestInit = {}) {
@@ -67,6 +73,105 @@ describe('handoff Worker integration', () => {
       expect(response.status).toBe(status);
       expect(reads).toBe(0);
     }
+  });
+
+  it('atomically reserves the last active pairing slot across two rooms', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Existing web' }) });
+    expect(created.status).toBe(200);
+    const existing = await created.json<{ code: string }>();
+    const claimed = await api(`/api/v1/pairs/${existing.code}/claim`, { method: 'POST', body: '{}' });
+    const mobile = await claimed.json<{ token: string; receiverId: string }>();
+    const confirmMobile = (code: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token })
+    });
+    const confirmWeb = (code: string, cookie: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', headers: { cookie }, body: '{}'
+    });
+    await confirmWeb(existing.code, created.headers.get('set-cookie')!);
+    expect((await confirmMobile(existing.code)).status).toBe(200);
+
+    const now = Date.now();
+    await env.DB.batch(Array.from({ length: 18 }, (_, index) => [
+      env.DB.prepare("INSERT INTO receivers (id, token_hash, kind, label, created_at) VALUES (?, ?, 'web', 'Fixture', ?)")
+        .bind(`seeded-web-${index}`, `hash-${index}`, now),
+      env.DB.prepare("INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at) VALUES (?, ?, ?, ?)")
+        .bind(`seeded-pair-${index}`, `seeded-web-${index}`, mobile.receiverId, now)
+    ]).flat());
+
+    const pending: Array<{ code: string; receiverId: string }> = [];
+    for (let index = 0; index < 2; index += 1) {
+      const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+      expect(created.status).toBe(200);
+      const entry = await created.json<{ code: string; receiverId: string }>();
+      pending.push(entry);
+      const claimed = await api(`/api/v1/pairs/${entry.code}/claim`, {
+        method: 'POST', body: JSON.stringify({ mobileReceiverId: mobile.receiverId, mobileToken: mobile.token })
+      });
+      expect(claimed.status).toBe(200);
+      expect((await confirmWeb(entry.code, created.headers.get('set-cookie')!)).status).toBe(200);
+    }
+    const outcomes = await Promise.all(pending.map(({ code }) => confirmMobile(code)));
+    expect(outcomes.map(({ status }) => status).sort()).toEqual([200, 409]);
+    const rejected = pending[outcomes.findIndex(({ status }) => status === 409)];
+    expect(await env.DB.prepare('SELECT id FROM receivers WHERE id = ?').bind(rejected.receiverId).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE mobile_receiver_id = ? AND revoked_at IS NULL')
+      .bind(mobile.receiverId).first('count')).toBe(20);
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO receivers (id, token_hash, kind, label, created_at) VALUES ('legacy-web', 'legacy-hash', 'web', 'Legacy', ?)").bind(now),
+      env.DB.prepare("INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at) VALUES ('legacy-pair', 'legacy-web', ?, ?)").bind(mobile.receiverId, now)
+    ]);
+    const authorization = `Bearer ${mobile.token}`;
+    const tooMany = await api('/api/v1/handoffs', {
+      method: 'POST', headers: { authorization }, body: JSON.stringify({ data: 'ordinary fixture' })
+    });
+    expect(tooMany.status).toBe(409);
+    await expect(tooMany.json()).resolves.toEqual({ error: 'pair_limit_exceeded' });
+    const devices = await api('/api/v1/mobile/devices', { headers: { authorization } });
+    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 21 });
+  });
+
+  it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const cookie = created.headers.get('set-cookie')!;
+    const claimed = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{}' });
+    const { token } = await claimed.json<{ token: string }>();
+    const pending = await api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: '{}', headers: { cookie }
+    });
+    expect(pending.status).toBe(200);
+    const paired = await api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token })
+    });
+    await expect(paired.json()).resolves.toMatchObject({ status: 'paired' });
+
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      if (!session) throw new Error('fixture pairing is missing');
+      await state.storage.put('pair-session', { ...session, status: 'pending', persistingPair: true, expiresAt: 0 });
+      await instance.alarm();
+    });
+    const status = await api(`/api/v1/pairs/${code}/status`, { headers: { cookie } });
+    await expect(status.json()).resolves.toMatchObject({ status: 'paired' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE id = ?').bind(code).first('count')).toBe(1);
+
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      if (!session) throw new Error('fixture pairing is missing');
+      await state.storage.put('pair-session', {
+        ...session, status: 'pending', persistingPair: true, expiresAt: 0, pairRetryCount: 5, pairRetryAt: 0
+      });
+      await state.storage.setAlarm(Date.now() + 5000);
+      await instance.alarm();
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('pair-session')).toMatchObject({ status: 'pending', pairRetryCount: 5 });
+    });
+    const resumed = await api(`/api/v1/pairs/${code}/confirm`, { method: 'POST', body: '{}', headers: { cookie } });
+    await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE id = ?').bind(code).first('count')).toBe(1);
   });
 
   it('requires both devices to confirm before a mobile payload reaches the web inbox', async () => {
@@ -278,7 +383,8 @@ describe('handoff Worker integration', () => {
     });
     if (direct) {
       expect((await createLink(extensionId)).status).toBe(400);
-      expect((await createLink('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'chrome-runtime')).status).toBe(403);
+      const wrongExtension = await createLink('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'chrome-runtime');
+      expect(wrongExtension.status, await wrongExtension.text()).toBe(403);
       const beforeSwitch = await worker.fetch(new Request(`https://qr.test/api/v1/pairs/${web.code}/connector-link`, {
         method: 'POST',
         body: JSON.stringify({ extensionId }),
