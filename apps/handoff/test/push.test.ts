@@ -12,12 +12,12 @@ describe("handoff delivery", () => {
     expect(handoffDeliveryRoute({ web: 0, connector: 0 })).toBe("push");
   });
 
-  it("sends a minimal Push body with high urgency and VAPID details", async () => {
+  it("sends the handoff expiry with high urgency and VAPID details", async () => {
     const calls: unknown[][] = [];
     const send = createHandoffPushSender({ async sendNotification(...args: unknown[]) { calls.push(args); } } as never);
-    await expect(send(extension, config, "event-1", "AB2CDE3F")).resolves.toEqual({ sent: true });
+    await expect(send(extension, config, "event-1", "AB2CDE3F", 60_000)).resolves.toEqual({ sent: true });
     expect(calls).toHaveLength(1);
-    expect(calls[0][1]).toBe(JSON.stringify({ type: "handoff", eventId: "event-1", code: "AB2CDE3F" }));
+    expect(calls[0][1]).toBe(JSON.stringify({ type: "handoff", eventId: "event-1", code: "AB2CDE3F", expiresAt: 60_000 }));
     expect(calls[0][2]).toMatchObject({ TTL: 60, urgency: "high", vapidDetails: config });
   });
 

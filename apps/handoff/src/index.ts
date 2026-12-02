@@ -237,9 +237,9 @@ export class PairingRoom extends DurableObject<Env> {
           socket.close(1001, "socket unavailable");
         }
       }
-      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
+      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     } else {
-      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
+      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     }
     return json({ event: publicEvent(event) }, 201);
   }
@@ -371,11 +371,11 @@ export class PairingRoom extends DurableObject<Env> {
     });
   }
 
-  private async dispatchHandoffPush(receiverId: string, code: string, eventId: string) {
+  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent) {
     const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
-      (channel) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, eventId, code),
+      (channel) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt),
       async (channel) => { await this.env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(Date.now(), channel.id).run(); }
     );
   }

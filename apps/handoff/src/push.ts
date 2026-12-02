@@ -48,13 +48,13 @@ export async function deliverHandoffPush(channels: DeliveryChannel[], send: (cha
 }
 
 export function createHandoffPushSender(client: PushClient = webpush) {
-  return async (subscription: PushSubscriptionRecord, config: VapidConfig, eventId: string, code: string): Promise<PushResult> => {
+  return async (subscription: PushSubscriptionRecord, config: VapidConfig, eventId: string, code: string, expiresAt?: number): Promise<PushResult> => {
     if (!approvedPushEndpoint(subscription.endpoint)) return { sent: false, expired: true };
     if (!canSendPush(config)) return { sent: false };
     try {
       await client.sendNotification(
         { endpoint: subscription.endpoint, keys: { p256dh: subscription.p256dh, auth: subscription.auth } },
-        JSON.stringify({ type: "handoff", eventId, code }),
+        JSON.stringify({ type: "handoff", eventId, code, expiresAt }),
         {
           TTL: 60,
           urgency: "high",
