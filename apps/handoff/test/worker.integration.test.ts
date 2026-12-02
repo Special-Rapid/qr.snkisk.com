@@ -27,6 +27,48 @@ describe('handoff Worker integration', () => {
     expect(response.status).toBe(413);
   });
 
+  it('does not read the body before required identity inputs are present', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Preflight Web' }) });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+
+    const directEnv = {
+      ...env,
+      ASSETS: {
+        fetch: async () => new Response(null, { status: 404 }),
+        connect: () => { throw new Error('Unexpected asset connection'); }
+      }
+    };
+    for (const [path, status, authorization] of [
+      ['/api/v1/handoffs', 401],
+      ['/api/v1/handoffs', 401, 'Bearer incomplete'],
+      ['/api/v1/handoffs/status', 400],
+      ['/api/v1/mobile/label', 401],
+      ['/api/v1/connector-links/claim', 401],
+      [`/api/v1/pairs/${code}/connector-link`, 401],
+      [`/api/v1/pairs/${code}/ack`, 401],
+      [`/api/v1/pairs/${code}/ack?connector=test-connector`, 401]
+    ] as const) {
+      let reads = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          reads += 1;
+          controller.enqueue(new TextEncoder().encode('{}'));
+          controller.close();
+        }
+      }, { highWaterMark: 0 });
+      const headers = new Headers({ 'content-type': 'application/json' });
+      if (authorization) headers.set('authorization', authorization);
+      const response = await worker.fetch(new Request(`https://qr.test${path}`, {
+        method: 'POST',
+        headers,
+        body
+      }), directEnv);
+      expect(response.status).toBe(status);
+      expect(reads).toBe(0);
+    }
+  });
+
   it('requires both devices to confirm before a mobile payload reaches the web inbox', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Test Web' }), headers: { 'content-type': 'application/json' } });
     expect(created.status).toBe(200);
