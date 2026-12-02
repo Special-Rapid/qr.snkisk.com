@@ -1,13 +1,16 @@
 import { cloudflareTest } from '@cloudflare/vitest-plugin';
 import { defineConfig } from 'vitest/config';
 
+const connectorMode = process.env.HANDOFF_TEST_LEGACY === "1" ? "false"
+  : process.env.HANDOFF_TEST_DISABLED === "1" ? "disabled" : "true";
+
 export default defineConfig({
   plugins: [cloudflareTest({
     wrangler: { configPath: './wrangler.jsonc' },
     miniflare: {
       bindings: {
         APPROVED_CHROME_EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop',
-        CONNECTOR_RUNTIME_V2: process.env.HANDOFF_TEST_LEGACY === '1' ? 'false' : 'true',
+        CONNECTOR_RUNTIME_V2: connectorMode,
       },
     },
   })],

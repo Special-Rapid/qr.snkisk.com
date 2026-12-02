@@ -2,6 +2,8 @@ import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 
+const connectorDisabled = env.CONNECTOR_RUNTIME_V2 === 'disabled';
+
 const schema = `
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS pairings (id TEXT PRIMARY KEY, web_receiver_id TEXT NOT NULL, mobile_receiver_id TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
@@ -50,10 +52,10 @@ describe('handoff Worker integration', () => {
       ['/api/v1/handoffs', 401, 'Bearer incomplete'],
       ['/api/v1/handoffs/status', 400],
       ['/api/v1/mobile/label', 401],
-      ['/api/v1/connector-links/claim', 401],
-      [`/api/v1/pairs/${code}/connector-link`, 401],
+      ['/api/v1/connector-links/claim', connectorDisabled ? 403 : 401],
+      [`/api/v1/pairs/${code}/connector-link`, connectorDisabled ? 403 : 401],
       [`/api/v1/pairs/${code}/ack`, 401],
-      [`/api/v1/pairs/${code}/ack?connector=test-connector`, 401]
+      [`/api/v1/pairs/${code}/ack?connector=test-connector`, connectorDisabled ? 403 : 401]
     ] as const) {
       let reads = 0;
       const body = new ReadableStream<Uint8Array>({
@@ -129,6 +131,29 @@ describe('handoff Worker integration', () => {
     await expect(tooMany.json()).resolves.toEqual({ error: 'pair_limit_exceeded' });
     const devices = await api('/api/v1/mobile/devices', { headers: { authorization } });
     await expect(devices.json()).resolves.toMatchObject({ deviceCount: 21 });
+
+    const room = env.PAIR_DO.getByName(`pair:${rejected.code}`);
+    const waiting = await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<{ pairRetryAt: number; pairRetryCount: number; expiresAt: number }>('pair-session');
+      expect(await state.storage.getAlarm()).toBe(session?.expiresAt);
+      return session;
+    });
+    expect(waiting?.pairRetryAt).toBeGreaterThan(Date.now());
+
+    // Simulate two existing paired devices freeing their slots while the confirmation is waiting.
+    await env.DB.prepare("UPDATE pairings SET revoked_at = ? WHERE id IN ('legacy-pair', 'seeded-pair-0')").bind(now).run();
+    const retry = await confirmMobile(rejected.code);
+    expect(retry.status).toBe(409);
+    await expect(retry.json()).resolves.toEqual({ error: 'pair_limit_or_unavailable' });
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(rejected.code).first()).toBeNull();
+
+    await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      expect(session).toMatchObject({ pairRetryAt: waiting?.pairRetryAt, pairRetryCount: waiting?.pairRetryCount });
+      await state.storage.put('pair-session', { ...session, pairRetryAt: 0 });
+    });
+    const resumed = await confirmMobile(rejected.code);
+    await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
   });
 
   it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
@@ -195,6 +220,19 @@ describe('handoff Worker integration', () => {
     await expect(renamed.json()).resolves.toEqual({ label: 'Kenta の Android' });
     const namedWebStatus = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: webCookie! } });
     await expect(namedWebStatus.json()).resolves.toMatchObject({ peerLabel: 'Kenta の Android' });
+
+    const connectorStatus = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
+    expect(connectorStatus.status).toBe(200);
+    await expect(connectorStatus.json()).resolves.toEqual({ connector: null });
+    if (connectorDisabled) {
+      const extensionId = env.APPROVED_CHROME_EXTENSION_ID;
+      const link = await api(`/api/v1/pairs/${web.code}/connector-link`, {
+        method: 'POST', headers: { cookie: webCookie! },
+        body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }),
+      });
+      expect(link.status).toBe(403);
+      await expect(link.json()).resolves.toEqual({ error: 'connector_unavailable' });
+    }
 
     const socketResponse = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
     expect(socketResponse.status).toBe(101);
@@ -365,7 +403,7 @@ describe('handoff Worker integration', () => {
     expect(claimed.status).toBe(410);
   });
 
-  it('links a Chrome connector to an existing web receiver without a second mobile pairing', async () => {
+  it.skipIf(connectorDisabled)('links a Chrome connector to an existing web receiver without a second mobile pairing', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Web' }), headers: { 'content-type': 'application/json' } });
     const web = await created.json<{ code: string }>();
     const webCookie = created.headers.get('set-cookie');
