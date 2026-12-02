@@ -427,10 +427,22 @@ export default {
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
 
-    if (request.method === "POST" && request.body) {
-      const bounded = await boundedHandoffRequest(request);
-      if (bounded instanceof Response) return withCors(bounded, request);
-      request = bounded;
+    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
+    if (request.method === "POST") {
+      const rejected = checkHandoffPostPrerequisites(request, env, url, match);
+      if (rejected) return withCors(rejected, request);
+
+      if (url.pathname === "/api/v1/pairs" || match?.[2] === "claim") {
+        const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+        const rate = await env.PAIR_DO.get(env.PAIR_DO.idFromName(`rate:${ip}`)).fetch("https://pair.internal/rate", { method: "POST" });
+        if (!rate.ok) return withCors(json({ error: "rate_limited" }, 429), request);
+      }
+
+      if (request.body) {
+        const bounded = await boundedHandoffRequest(request);
+        if (bounded instanceof Response) return withCors(bounded, request);
+        request = bounded;
+      }
     }
 
     if (request.method === "GET" && url.pathname === "/api/v1/vapid-public-key") {
@@ -449,12 +461,6 @@ export default {
       return withCors(await updateMobileLabel(request, env), request);
     }
 
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (request.method === "POST" && (url.pathname === "/api/v1/pairs" || url.pathname.endsWith("/claim"))) {
-      const rate = await env.PAIR_DO.get(env.PAIR_DO.idFromName(`rate:${ip}`)).fetch("https://pair.internal/rate", { method: "POST" });
-      if (!rate.ok) return withCors(json({ error: "rate_limited" }, 429), request);
-    }
-
     if (request.method === "POST" && url.pathname === "/api/v1/pairs") {
       const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
       if (body.receiver === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
@@ -466,7 +472,6 @@ export default {
       return withCors(json({ error: "try_again" }, 503), request);
     }
 
-    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     if (match) {
       const code = normalizePairCode(match[1]);
       if (!code) return withCors(json({ error: "invalid_code" }, 400), request);
@@ -542,7 +547,55 @@ export default {
   }
 } satisfies ExportedHandler<Env>;
 
+function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pair: RegExpMatchArray | null): Response | null {
+  switch (url.pathname) {
+    case "/api/v1/pairs":
+      return null;
+    case "/api/v1/connector-links/claim": {
+      const extensionId = extensionOriginId(request);
+      if (!extensionId) return json({ error: "unauthorized" }, 401);
+      const approved = approvedConnectorExtension(env);
+      return approved !== null && extensionId !== approved ? json({ error: "unapproved_extension" }, 403) : null;
+    }
+    case "/api/v1/mobile/label":
+    case "/api/v1/handoffs":
+      return isOpaqueToken(bearerToken(request)) ? null : json({ error: "unauthorized" }, 401);
+    case "/api/v1/handoffs/status":
+      return isOpaqueToken(bearerToken(request)) ? null : json({ error: "invalid_request" }, 400);
+  }
+
+  if (!pair) return json({ error: "not_found" }, 404);
+  const code = normalizePairCode(pair[1]);
+  if (!code) return json({ error: "invalid_code" }, 400);
+
+  switch (pair[2]) {
+    case "claim":
+    case "confirm":
+    case "revoke":
+      // Deployed mobile clients send their pairing credential in the JSON.
+      return null;
+    case "ack": {
+      if (url.searchParams.get("connector") || request.headers.get("x-qr-connector-id")) {
+        return isOpaqueToken(bearerToken(request)) ? null : json({ error: "unauthorized" }, 401);
+      }
+      const webToken = cookieValue(request, `qr_pair_${code}`) || request.headers.get("x-qr-web-token") || "";
+      return isOpaqueToken(webToken) ? null : json({ error: "unauthorized" }, 401);
+    }
+    case "push-subscriptions":
+    case "connector-link":
+    case "connector-disconnect":
+      return isOpaqueToken(cookieValue(request, `qr_pair_${code}`)) ? null : json({ error: "unauthorized" }, 401);
+    default:
+      return json({ error: "not_found" }, 404);
+  }
+}
+
 async function boundedHandoffRequest(request: Request): Promise<Request | Response> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > MAX_HANDOFF_REQUEST_BYTES) {
+    return json({ error: "request_too_large" }, 413);
+  }
+
   const reader = request.body!.getReader();
   const bytes = new Uint8Array(MAX_HANDOFF_REQUEST_BYTES);
   let size = 0;
@@ -689,7 +742,7 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
 }
 
 async function claimExtensionConnector(request: Request, env: Env) {
-  const extensionId = request.headers.get("origin")?.match(/^chrome-extension:\/\/([a-p]{32})$/)?.[1] ?? "";
+  const extensionId = extensionOriginId(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const token = typeof body?.token === "string" ? body.token : "";
   const subscription = parsePushSubscription(body?.subscription);
@@ -754,7 +807,11 @@ function parsePushSubscription(value: unknown): PushSubscriptionInput | null {
   return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
 }
 
+function isOpaqueToken(value: string) { return /^[A-Za-z0-9_-]{43}$/.test(value); }
 function isExtensionId(value: string) { return /^[a-p]{32}$/.test(value); }
+function extensionOriginId(request: Request) {
+  return request.headers.get("origin")?.match(/^chrome-extension:\/\/([a-p]{32})$/)?.[1] ?? "";
+}
 
 async function revokePersistedPair(env: Env, code: string) {
   const now = Date.now();
