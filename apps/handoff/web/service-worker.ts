@@ -4,7 +4,7 @@ interface WorkerEvents {
   sync: { tag: string; waitUntil(promise: Promise<unknown>): void };
   message: { data: unknown; waitUntil(promise: Promise<unknown>): void };
   activate: { waitUntil(promise: Promise<unknown>): void };
-  notificationclick: { notification: { data: unknown; close(): void }; waitUntil(promise: Promise<unknown>): void };
+  notificationclick: { notification: { close(): void }; waitUntil(promise: Promise<unknown>): void };
 }
 interface WorkerScope {
   addEventListener<K extends keyof WorkerEvents>(type: K, listener: (event: WorkerEvents[K]) => void): void;
@@ -13,12 +13,11 @@ interface WorkerScope {
     showNotification(title: string, options: { body: string; tag: string; renotify: boolean; data: { inbox: string; code: string; eventId: string } }): Promise<void>;
     sync?: { register(tag: string): Promise<void> };
   };
-  clients: Pick<Clients, "matchAll" | "openWindow">;
+  clients: Pick<Clients, "openWindow">;
 }
 // 未検証のpropertyへの既存アクセスだけを投影する。実行時のboxing/例外は保持する。
 type PushFields = { eventId?: unknown; code?: unknown } | null | undefined;
 type AckFields = { eventId?: unknown; code?: unknown } | null | undefined;
-type NotificationFields = { inbox?: unknown; code?: unknown; eventId?: unknown } | null | undefined;
 
 const ACK_CACHE = "qr-scan-pending-acks-v1";
 
@@ -32,8 +31,6 @@ const ACK_CACHE = "qr-scan-pending-acks-v1";
       body: "新しい読み取り結果があります。",
       tag: `qr-scan-handoff:${eventId}`,
       renotify: false,
-      // The URL is deliberately not included in Push data. It is resolved only after a
-      // notification click, through the authenticated same-origin event endpoint.
       data: { inbox: "/", code, eventId }
     });
     if (code && eventId) await queueAndDrainAck(code, eventId);
@@ -77,30 +74,6 @@ async function drainAcks() {
 
 (self as unknown as WorkerScope).addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil((async () => {
-    const target = await notificationTarget(event.notification.data);
-    const windows = await (self as unknown as WorkerScope).clients.matchAll({ type: "window", includeUncontrolled: true });
-    if (target.direct) return (self as unknown as WorkerScope).clients.openWindow(target.href);
-    const existing = windows.find((client) => client.url.startsWith((self as unknown as WorkerScope).location.origin));
-    if (existing) return existing.focus();
-    return (self as unknown as WorkerScope).clients.openWindow(target.href);
-  })());
+  const worker = self as unknown as WorkerScope;
+  event.waitUntil(worker.clients.openWindow(new URL("/", worker.location.origin).href));
 });
-
-async function notificationTarget(data: unknown): Promise<{ href: string; direct: boolean }> {
-  const inbox = new URL(((data as NotificationFields)?.inbox ?? "/") as string, (self as unknown as WorkerScope).location.origin).href;
-  const code = typeof (data as NotificationFields)?.code === "string" ? (data as { code: string }).code : "";
-  const eventId = typeof (data as NotificationFields)?.eventId === "string" ? (data as { eventId: string }).eventId : "";
-  if (!/^[A-Z0-9-]{4,32}$/i.test(code) || !eventId) return { href: inbox, direct: false };
-  try {
-    const response = await fetch(`/api/v1/pairs/${encodeURIComponent(code)}/events?event=${encodeURIComponent(eventId)}`, { credentials: "same-origin" });
-    if (!response.ok) return { href: inbox, direct: false };
-    const body = await response.json() as { events?: unknown } | null | undefined;
-    const event: unknown = Array.isArray(body?.events) ? body.events.find((item: unknown) => (item as { id?: unknown } | null | undefined)?.id === eventId) : null;
-    const target = typeof (event as { openUrl?: unknown } | null | undefined)?.openUrl === "string" ? new URL((event as { openUrl: string }).openUrl) : null;
-    if (!target || !["http:", "https:"].includes(target.protocol)) return { href: inbox, direct: false };
-    return { href: target.href, direct: true };
-  } catch {
-    return { href: inbox, direct: false };
-  }
-}

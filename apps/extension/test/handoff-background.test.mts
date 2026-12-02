@@ -39,7 +39,7 @@ function createChrome() {
   return {
     values, notifications, tabs, alarms, messageEvent,
     chrome: {
-      runtime: { id: "abcdefghijklmnopabcdefghijklmnop", onInstalled: event(), onStartup: event(), onMessage: messageEvent, getURL: (path: string) => `chrome-extension://test/${path}` },
+      runtime: { id: "abcdefghijklmnopabcdefghijklmnop", onInstalled: event(), onStartup: event(), onMessage: messageEvent, onMessageExternal: event(), getURL: (path: string) => `chrome-extension://test/${path}` },
       alarms: { onAlarm: event<[unknown]>(), create(name: string, options: unknown) { alarms.push({ name, options }); }, async clear(name: string) { alarms.push({ clear: name }); return true; } },
       storage: { local: { async get(key: string) { return { [key]: values[key] }; }, async set(next: Record<string, unknown>) { Object.assign(values, next); }, async remove(keys: string | string[]) { for (const key of Array.isArray(keys) ? keys : [keys]) delete values[key]; } } },
       notifications: { onClicked: event<[string]>(), async create(id: string, options: unknown) { const existing = notifications.findIndex((notification) => notification.id === id); if (existing >= 0) notifications[existing] = { id, options }; else notifications.push({ id, options }); } },

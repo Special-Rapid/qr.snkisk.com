@@ -27,9 +27,7 @@ describe("web receiver markup", () => {
     expect(serviceWorker).toContain('addEventListener("push"');
     expect(serviceWorker).toContain('addEventListener("notificationclick"');
     expect(serviceWorker).not.toContain("event.data.text");
-    expect(serviceWorker).toContain('events?event=${encodeURIComponent(eventId)}');
     expect(serviceWorker).toContain('credentials: "same-origin"');
-    expect(serviceWorker).toContain('["http:", "https:"]');
     expect(app).toContain('import { notificationPermissionState } from "/notification-state.js"');
     expect(app).toContain('setNotificationStatusKey(permissionState.statusKey, permissionState.isError)');
     expect(app).toContain('push_unavailable: t("pushUnavailable")');
@@ -79,15 +77,13 @@ describe("web receiver markup", () => {
     }
   });
 
-  it("resolves an authenticated Push event at click time and opens only its HTTP(S) URL", async () => {
+  it("opens the inbox from a Push notification without using the destination data", async () => {
     const serviceWorker = await SELF.fetch("https://qr.test/service-worker.js").then((response) => response.text());
     const handlers = new Map<string, WorkerFixtureHandler>();
     const opened: string[] = [];
     const previousFetch = globalThis.fetch;
-    (globalThis as unknown as WorkerFixtureGlobals).fetch = async (input: unknown) => {
-      expect(String(input)).toContain("/api/v1/pairs/AB2CDE3F/events?event=event-1");
-      return { ok: true, async json() { return { events: [{ id: "event-1", openUrl: "https://example.com/direct" }] }; } };
-    };
+    let fetched = false;
+    (globalThis as unknown as WorkerFixtureGlobals).fetch = async () => { fetched = true; };
     const scope: WorkerFixtureScope = {
       addEventListener(type, handler) { handlers.set(type, handler); },
       location: { origin: "https://qr.test" },
@@ -97,11 +93,12 @@ describe("web receiver markup", () => {
       (new Function("self", serviceWorker) as WorkerFixtureExecutor)(scope);
       let completed: Promise<unknown> | undefined;
       handlers.get("notificationclick")!({
-        notification: { data: { inbox: "/", code: "AB2CDE3F", eventId: "event-1" }, close() {} },
+        notification: { data: { inbox: "https://outside.example/", code: "AB2CDE3F", eventId: "event-1" }, close() {} },
         waitUntil(promise) { completed = promise; }
       });
       await completed;
-      expect(opened).toEqual(["https://example.com/direct"]);
+      expect(opened).toEqual(["https://qr.test/"]);
+      expect(fetched).toBe(false);
     } finally {
       (globalThis as unknown as WorkerFixtureGlobals).fetch = previousFetch;
     }

@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
-import { deliverHandoffPush, handoffDeliveryRoute, sendHandoffPush, type DeliveryChannel } from "./push";
+import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, sendHandoffPush, type DeliveryChannel } from "./push";
 
 type Env = {
   ASSETS: Fetcher;
   DB: D1Database;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
+  APPROVED_CHROME_EXTENSION_ID?: string;
+  CONNECTOR_RUNTIME_V2?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -52,8 +54,24 @@ type ConnectorAttachment = { role: "connector"; connectorId: string };
 
 const CONNECTOR_LINK_TTL_MS = 60_000;
 const CONNECTOR_PROTOCOL_PREFIX = "qr-scan.";
+const CONNECTOR_LINK_PROTOCOL = "chrome-runtime";
+const CONNECTOR_LINK_PREFIX = "runtime.";
+const MAX_HANDOFF_REQUEST_BYTES = 32 * 1024;
+const MAX_PENDING_HANDOFFS = 64;
+const MAX_RETAINED_HANDOFFS = 256;
+const MAX_HANDOFF_QUEUE_BYTES = 1024 * 1024;
+const MAX_WEB_PUSH_CHANNELS = 4;
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+// null preserves legacy compatibility; an invalid configured ID in strict
+// mode matches no extension.
+function approvedConnectorExtension(env: Env): string | null {
+  if (env.CONNECTOR_RUNTIME_V2 !== "true") return null;
+  const extensionId = env.APPROVED_CHROME_EXTENSION_ID ?? "";
+  return isExtensionId(extensionId) ? extensionId : "";
+}
+
 
 export class PairingRoom extends DurableObject<Env> {
   private readonly sessionKey = "pair-session";
@@ -178,21 +196,48 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   private async createHandoff(body: Record<string, unknown>) {
-    const session = await this.getSession();
-    if (!session || session.status !== "paired" || !session.mobile) return json({ error: "not_paired" }, 409);
-    if (body.senderId !== session.mobile.id) return json({ error: "unauthorized" }, 401);
     const data = validatePayload(body.data);
     if (!data) return json({ error: "invalid_payload" }, 400);
-    const events = await this.getEvents();
-    const event = { id: crypto.randomUUID(), data, createdAt: Date.now(), expiresAt: Date.now() + HANDOFF_TTL_MS };
-    events.push(event);
-    await this.saveEvents(events);
+    const now = Date.now();
+    const event = { id: crypto.randomUUID(), data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
+    const saved = await this.ctx.storage.transaction(async (transaction) => {
+      const session = await transaction.get<PairSession>(this.sessionKey);
+      if (!session || session.status !== "paired" || !session.mobile) return { error: "not_paired", status: 409 } as const;
+      if (body.senderId !== session.mobile.id) return { error: "unauthorized", status: 401 } as const;
+      const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
+      const active = current.filter((item) => item.expiresAt > now);
+      if (active.length >= MAX_RETAINED_HANDOFFS || active.filter((item) => !item.acknowledgedAt).length >= MAX_PENDING_HANDOFFS) {
+        return { error: "queue_full", status: 429 } as const;
+      }
+      active.push(event);
+      if (new TextEncoder().encode(JSON.stringify(active)).byteLength > MAX_HANDOFF_QUEUE_BYTES) {
+        return { error: "queue_full", status: 429 } as const;
+      }
+      await transaction.put(this.eventsKey, active);
+      return { session, events: active };
+    });
+    if ("error" in saved) return json({ error: saved.error }, saved.status);
+    const { session, events } = saved;
     await this.scheduleAlarm(session, events);
-    const route = handoffDeliveryRoute({ web: this.ctx.getWebSockets("web").length, connector: this.ctx.getWebSockets("connector").length });
+    const webCount = this.ctx.getWebSockets("web").length;
+    const connectorSockets = webCount > 0
+      ? []
+      : await this.getActiveConnectorSockets(session.web.id).catch(() => []);
+    const route = handoffDeliveryRoute({ web: webCount, connector: connectorSockets.length });
     if (route === "web") {
       this.broadcast({ type: "handoff", event: publicEvent(event) }, "web");
     } else if (route === "connector") {
-      this.broadcast({ type: "handoff", eventId: event.id }, "connector");
+      const message = JSON.stringify({ type: "handoff", eventId: event.id });
+      let sent = false;
+      for (const socket of connectorSockets) {
+        try {
+          socket.send(message);
+          sent = true;
+        } catch {
+          socket.close(1001, "socket unavailable");
+        }
+      }
+      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
     } else {
       this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
     }
@@ -207,7 +252,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<{ id: string; token_hash: string }>();
+      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>();
       if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     } else {
       const token = request.headers.get("x-qr-web-token") ?? "";
@@ -260,7 +305,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<{ id: string; token_hash: string }>() : null;
+      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>() : null;
       if (!session || session.status !== "paired" || !connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
       const requestedEventId = new URL(request.url).searchParams.get("event");
       const events = (await this.getEvents()).filter((event) => event.expiresAt > Date.now());
@@ -302,7 +347,7 @@ export class PairingRoom extends DurableObject<Env> {
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     const token = request.headers.get("x-qr-connector-token") ?? "";
     if (!session || session.status !== "paired" || !connectorId || !token) return json({ error: "unauthorized" }, 401);
-    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<ConnectorRecord>();
+    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<ConnectorRecord>();
     if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -313,8 +358,21 @@ export class PairingRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, headers: protocol ? { "sec-websocket-protocol": protocol } : undefined, webSocket: client });
   }
 
+  private async getActiveConnectorSockets(receiverId: string) {
+    const sockets = this.ctx.getWebSockets("connector");
+    if (!sockets.length) return [];
+    const connectors = await this.env.DB.prepare(
+      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL"
+    ).bind(receiverId, approvedConnectorExtension(this.env)).all<{ id: string }>();
+    const active = new Set(connectors.results.map((connector) => connector.id));
+    return sockets.filter((socket) => {
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      return attachment?.role === "connector" && active.has(attachment.connectorId);
+    });
+  }
+
   private async dispatchHandoffPush(receiverId: string, code: string, eventId: string) {
-    const channels = await this.env.DB.prepare("SELECT id, endpoint, p256dh, auth, kind FROM receiver_delivery_channels WHERE receiver_id = ? AND revoked_at IS NULL ORDER BY CASE kind WHEN 'extension_push' THEN 0 ELSE 1 END, updated_at DESC").bind(receiverId).all<DeliveryChannel>();
+    const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
       (channel) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, eventId, code),
@@ -368,6 +426,12 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
+
+    if (request.method === "POST" && request.body) {
+      const bounded = await boundedHandoffRequest(request);
+      if (bounded instanceof Response) return withCors(bounded, request);
+      request = bounded;
+    }
 
     if (request.method === "GET" && url.pathname === "/api/v1/vapid-public-key") {
       return withCors(env.VAPID_PUBLIC_KEY ? json({ publicKey: env.VAPID_PUBLIC_KEY }) : json({ error: "push_unavailable" }, 503), request);
@@ -478,6 +542,31 @@ export default {
   }
 } satisfies ExportedHandler<Env>;
 
+async function boundedHandoffRequest(request: Request): Promise<Request | Response> {
+  const reader = request.body!.getReader();
+  const bytes = new Uint8Array(MAX_HANDOFF_REQUEST_BYTES);
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > bytes.byteLength - size) {
+        void reader.cancel().catch(() => {});
+        return json({ error: "request_too_large" }, 413);
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    const headers = new Headers(request.headers);
+    headers.delete("content-length");
+    return new Request(request, { body: bytes.subarray(0, size), headers });
+  } catch {
+    return json({ error: "invalid_request" }, 400);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 async function sendHandoff(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
@@ -549,7 +638,7 @@ async function saveWebPushSubscription(request: Request, env: Env, code: string,
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const subscription = parsePushSubscription(body?.subscription);
   if (!subscription) return json({ error: "invalid_subscription" }, 400);
-  await saveDeliveryChannel(env, membership.receiverId, "web_push", subscription);
+  if (!await saveWebPushChannel(env, membership.receiverId, subscription)) return json({ error: "push_subscription_unavailable" }, 409);
   return json({ status: "subscribed" }, 201);
 }
 
@@ -558,23 +647,28 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
   if (!membership) return json({ error: "unauthorized" }, 401);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const extensionId = typeof body?.extensionId === "string" ? body.extensionId : "";
-  if (!isExtensionId(extensionId)) return json({ error: "invalid_extension" }, 400);
-  const token = createOpaqueToken();
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (!isExtensionId(extensionId) || (direct && body?.delivery !== CONNECTOR_LINK_PROTOCOL)) {
+    return json({ error: "invalid_extension" }, 400);
+  }
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  const token = (direct ? CONNECTOR_LINK_PREFIX : "") + createOpaqueToken();
   const now = Date.now();
   await env.DB.prepare("INSERT INTO connector_link_tokens (token_hash, receiver_id, pairing_id, extension_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
-  return json({ token, expiresAt: now + CONNECTOR_LINK_TTL_MS });
+  return json({ token, delivery: direct ? CONNECTOR_LINK_PROTOCOL : "page-bridge", expiresAt: now + CONNECTOR_LINK_TTL_MS });
 }
 
 async function connectorStatus(env: Env, code: string, webToken: string) {
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId).first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
+  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId, approvedConnectorExtension(env)).first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
   return json({ connector: connector ? { id: connector.id, extensionId: connector.extension_id, label: connector.label, createdAt: connector.created_at, lastSeenAt: connector.last_seen_at } : null });
 }
 
 async function connectorHealth(env: Env, code: string, connectorId: string, token: string) {
   if (!connectorId || !token) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), code).first<{ id: string }>();
+  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), approvedConnectorExtension(env), code).first<{ id: string }>();
   return connector ? json({ status: "active" }) : json({ error: "unauthorized" }, 401);
 }
 
@@ -586,6 +680,7 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
   if (!isExtensionId(extensionId)) return json({ error: "invalid_extension" }, 400);
   const now = Date.now();
   await env.DB.batch([
+    env.DB.prepare("UPDATE connector_link_tokens SET used_at = ? WHERE receiver_id = ? AND extension_id = ? AND used_at IS NULL").bind(now, membership.receiverId, extensionId),
     env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE connector_id IN (SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL) AND revoked_at IS NULL").bind(now, membership.receiverId, extensionId),
     env.DB.prepare("UPDATE receiver_connectors SET revoked_at = ? WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(now, membership.receiverId, extensionId)
   ]);
@@ -599,39 +694,44 @@ async function claimExtensionConnector(request: Request, env: Env) {
   const token = typeof body?.token === "string" ? body.token : "";
   const subscription = parsePushSubscription(body?.subscription);
   if (!extensionId || !token || !subscription || body?.extensionId !== extensionId) return json({ error: "unauthorized" }, 401);
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  if (direct !== token.startsWith(CONNECTOR_LINK_PREFIX)) return json({ error: "link_expired" }, 410);
   const now = Date.now();
   const tokenHash = await hashToken(token);
-  const link = await env.DB.prepare("SELECT t.receiver_id, t.pairing_id, t.extension_id FROM connector_link_tokens t JOIN pairings p ON p.id = t.pairing_id JOIN receivers r ON r.id = t.receiver_id WHERE t.token_hash = ? AND t.expires_at > ? AND t.used_at IS NULL AND p.revoked_at IS NULL AND r.revoked_at IS NULL").bind(tokenHash, now).first<{ receiver_id: string; pairing_id: string; extension_id: string }>();
-  if (!link || link.extension_id !== extensionId) return json({ error: "link_expired" }, 410);
-  const consumed = await env.DB.prepare("UPDATE connector_link_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND EXISTS (SELECT 1 FROM pairings p JOIN receivers r ON r.id = connector_link_tokens.receiver_id WHERE p.id = connector_link_tokens.pairing_id AND p.revoked_at IS NULL AND r.revoked_at IS NULL)").bind(now, tokenHash, now).run();
-  if (consumed.meta.changes !== 1) return json({ error: "link_expired" }, 410);
+  const eligibleLink = "SELECT t.receiver_id, t.pairing_id FROM connector_link_tokens t JOIN pairings p ON p.id = t.pairing_id JOIN receivers r ON r.id = t.receiver_id WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND t.extension_id = ?3 AND t.used_at IS NULL AND p.revoked_at IS NULL AND r.revoked_at IS NULL";
+  const link = await env.DB.prepare(eligibleLink).bind(tokenHash, now, extensionId).first<{ receiver_id: string; pairing_id: string }>();
+  if (!link) return json({ error: "link_expired" }, 410);
 
   const connectorId = crypto.randomUUID();
   const connectorToken = createOpaqueToken();
   const connectorTokenHash = await hashToken(connectorToken);
-  const activeConnector = await env.DB.prepare("SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(link.receiver_id, extensionId).first<{ id: string }>();
-  const statements: D1PreparedStatement[] = [];
-  if (activeConnector) {
-    statements.push(
-      env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE connector_id = ? AND revoked_at IS NULL").bind(now, activeConnector.id),
-      env.DB.prepare("UPDATE receiver_connectors SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, activeConnector.id)
-    );
-  }
-  statements.push(
-    env.DB.prepare("INSERT INTO receiver_connectors (id, receiver_id, token_hash, extension_id, label, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(connectorId, link.receiver_id, connectorTokenHash, extensionId, "Chrome connector", now, now),
-    env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL").bind(now, subscription.endpoint),
-    env.DB.prepare("INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) VALUES (?, ?, ?, 'extension_push', ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), link.receiver_id, connectorId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, now)
-  );
-  await env.DB.batch(statements);
+  // The link remains eligible only until the last statement in this atomic D1 batch.
+  const [, , inserted] = await env.DB.batch([
+    env.DB.prepare(`UPDATE receiver_delivery_channels SET revoked_at = ?2 WHERE connector_id IN (SELECT id FROM receiver_connectors WHERE receiver_id = ?4 AND extension_id = ?3 AND revoked_at IS NULL) AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, link.receiver_id),
+    env.DB.prepare(`UPDATE receiver_connectors SET revoked_at = ?2 WHERE receiver_id = ?4 AND extension_id = ?3 AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, link.receiver_id),
+    env.DB.prepare(`INSERT INTO receiver_connectors (id, receiver_id, token_hash, extension_id, label, created_at, last_seen_at) SELECT ?4, receiver_id, ?5, ?3, 'Chrome connector', ?2, ?2 FROM (${eligibleLink})`).bind(tokenHash, now, extensionId, connectorId, connectorTokenHash),
+    env.DB.prepare(`UPDATE receiver_delivery_channels SET revoked_at = ?2 WHERE endpoint = ?4 AND p256dh = ?5 AND auth = ?6 AND kind = 'extension_push' AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth),
+    env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) SELECT ?4, receiver_id, ?5, 'extension_push', ?6, ?7, ?8, ?2, ?2 FROM (${eligibleLink})`).bind(tokenHash, now, extensionId, crypto.randomUUID(), connectorId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth),
+    env.DB.prepare(`UPDATE connector_link_tokens SET used_at = ?2 WHERE token_hash = ?1 AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId)
+  ]);
+  if (inserted.meta.changes !== 1) return json({ error: "link_expired" }, 410);
   return json({ connector: { id: connectorId, token: connectorToken, code: link.pairing_id, extensionId } }, 201);
 }
 
-async function saveDeliveryChannel(env: Env, receiverId: string, kind: "web_push" | "extension_push", subscription: PushSubscriptionInput, connectorId?: string) {
+async function saveWebPushChannel(env: Env, receiverId: string, subscription: PushSubscriptionInput) {
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL").bind(now, subscription.endpoint),
-    env.DB.prepare("INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), receiverId, connectorId ?? null, kind, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, now)
-  ]);
+  const saved = await env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, kind, endpoint, p256dh, auth, created_at, updated_at)
+    SELECT ?1, ?2, 'web_push', ?3, ?4, ?5, ?6, ?6
+    WHERE EXISTS (SELECT 1 FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND endpoint = ?3 AND revoked_at IS NULL)
+      OR (SELECT COUNT(*) FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND revoked_at IS NULL) < ?7
+    ON CONFLICT(endpoint) WHERE revoked_at IS NULL DO UPDATE
+    SET receiver_id = excluded.receiver_id, p256dh = excluded.p256dh, auth = excluded.auth, updated_at = excluded.updated_at
+    WHERE receiver_delivery_channels.kind = 'web_push' AND (receiver_delivery_channels.receiver_id = excluded.receiver_id
+      OR (receiver_delivery_channels.p256dh = excluded.p256dh AND receiver_delivery_channels.auth = excluded.auth))`)
+    .bind(crypto.randomUUID(), receiverId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, MAX_WEB_PUSH_CHANNELS).run();
+  return saved.meta.changes === 1;
 }
 
 async function webMembership(env: Env, code: string, token: string) {
@@ -650,7 +750,7 @@ function parsePushSubscription(value: unknown): PushSubscriptionInput | null {
   const item = value as Record<string, unknown>;
   const endpoint = typeof item.endpoint === "string" ? item.endpoint : "";
   const keys = item.keys as Record<string, unknown> | undefined;
-  if (!endpoint.startsWith("https://") || endpoint.length > 4096 || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string" || keys.p256dh.length > 1024 || keys.auth.length > 512) return null;
+  if (!approvedPushEndpoint(endpoint) || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string" || keys.p256dh.length > 1024 || keys.auth.length > 512) return null;
   return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
 }
 
