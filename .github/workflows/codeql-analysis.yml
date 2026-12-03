@@ -58,6 +58,13 @@ jobs:
           pod install
           git diff -- Podfile.lock
 
+      - name: 共有画像の容量制限と復旧を検証
+        if: matrix.language == 'swift'
+        run: |
+          swiftc apps/mobile/modules/qr-scan-ocr/ios/SharedImageStorage.swift tooling/test-shared-image-storage.swift \
+            -o "$RUNNER_TEMP/verify-shared-image-storage"
+          "$RUNNER_TEMP/verify-shared-image-storage"
+
       - name: CodeQLを初期化
         uses: github/codeql-action/init@24c54180a607b1449ed407dd24f251e4e9147c8d # v4
         with:
