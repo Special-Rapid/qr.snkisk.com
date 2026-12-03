@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 private struct FixtureFailure: Error {
   let message: String
@@ -19,7 +21,91 @@ struct SharedImageStorageTests {
     try checkBusyStorage(root: root, time: time)
     try checkBusyPreviewRelease(root: root, time: time)
     try checkPublicationTime(root: root, time: time)
-    print("Shared image storage: 6 groups passed")
+    try checkPendingImages(root: root, time: time)
+    try checkRejectedFormat(root: root, time: time)
+    try checkImageAdmission(root: root, time: time)
+    print("Shared image storage: 9 groups passed")
+  }
+
+  private static func checkImageAdmission(root: URL, time: Date) throws {
+    try require(SharedImageStorage.admitsPixelDimensions(width: 8_000, height: 4_000), "accepts the source pixel budget")
+    try require(!SharedImageStorage.admitsPixelDimensions(width: 8_001, height: 4_000), "rejects pixels over budget")
+    try require(!SharedImageStorage.admitsPixelDimensions(width: Int.max, height: Int.max), "compares without overflow")
+    try require(!SharedImageStorage.admitsPixelDimensions(width: 1, height: 0), "rejects a zero dimension")
+
+    let fixture = root.appendingPathComponent("admission.png")
+    guard let canvas = CGContext(
+      data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ), let image = canvas.makeImage(),
+      let destination = CGImageDestinationCreateWithURL(fixture as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+      throw FixtureFailure(message: "creates a regular PNG fixture")
+    }
+    CGImageDestinationAddImage(destination, image, nil)
+    try require(CGImageDestinationFinalize(destination), "writes a regular PNG fixture")
+    try require(SharedImageStorage.imageSourceForDecoding(at: fixture) != nil, "accepts detected PNG content")
+
+    try Data("plain text".utf8).write(to: fixture)
+    try require(SharedImageStorage.imageSourceForDecoding(at: fixture) == nil, "does not trust a PNG filename")
+    let storage = SharedImageStorage(directory: root.appendingPathComponent("admission-stage"))
+    let handle = try SharedImageStorage.openProviderImage(fixture)
+    defer { try? handle.close() }
+    do {
+      _ = try storage.store(handle, clock: { time }, validate: { staged in
+        guard SharedImageStorage.imageSourceForDecoding(at: staged) != nil else { throw CocoaError(.fileReadCorruptFile) }
+      })
+      throw FixtureFailure(message: "publishes only admitted images")
+    } catch let error as CocoaError where error.code == .fileReadCorruptFile {}
+    let pending = try storage.pendingImages(now: time)
+    try require(pending.isEmpty, "leaves no pending image on rejection")
+  }
+
+  private static func checkRejectedFormat(root: URL, time: Date) throws {
+    let directory = root.appendingPathComponent("invalid-format")
+    let sourceURL = root.appendingPathComponent("unsupported")
+    let payload = Data([1, 2, 3])
+    try payload.write(to: sourceURL)
+    let storage = SharedImageStorage(directory: directory)
+    let source = try SharedImageStorage.openProviderImage(sourceURL)
+    defer { try? source.close() }
+    do {
+      _ = try storage.store(source, clock: { time }, validate: { candidate in
+        try require(try Data(contentsOf: candidate) == payload, "validation must see the complete copy")
+        throw CocoaError(.fileReadCorruptFile)
+      })
+      throw FixtureFailure(message: "invalid data was published")
+    } catch CocoaError.fileReadCorruptFile {}
+    try require(try storage.pendingImages(now: time).isEmpty, "invalid data must never appear in the list")
+    try require(try FileManager.default.contentsOfDirectory(atPath: directory.path) == [".admission.lock"],
+      "rejecting the file must clean the incomplete write")
+  }
+
+  private static func checkPendingImages(root: URL, time: Date) throws {
+    let directory = root.appendingPathComponent("pending")
+    let source = root.appendingPathComponent("pending-source")
+    try Data([18]).write(to: source)
+    let storage = SharedImageStorage(directory: directory)
+    let first = try storeFile(source, in: storage, at: time)
+    let second = try storeFile(source, in: storage, at: time.addingTimeInterval(10))
+    let partial = directory.appendingPathComponent(".20000000-0000-4000-8000-000000000000.partial")
+    try Data([19]).write(to: partial)
+    try FileManager.default.setAttributes([.modificationDate: time], ofItemAtPath: partial.path)
+    let link = directory.appendingPathComponent("20000000-0000-4000-8000-000000000001.image")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+
+    let received = try storage.pendingImages(now: time.addingTimeInterval(20))
+    try require(received.map(\.token) == [second, first], "pending images must be newest first and completed")
+    try require(received.last?.sharedAt == time, "pending image must retain its publication time")
+    let preview = SharedImageStorage(directory: directory)
+    let pinned = try preview.openForPreview(first, now: time)
+    let next = try storage.pendingImages(now: time.addingTimeInterval(300))
+    try require(next.map(\.token) == [second], "the image must be absent at its exact expiry")
+    try require(FileManager.default.fileExists(atPath: partial.path), "listing must not remove another write")
+    try require(FileManager.default.fileExists(atPath: pinned.path), "listing must preserve an active preview")
+    try require(preview.remove(first), "closing the preview must release the temporary image")
+    _ = try storage.pendingImages(now: time.addingTimeInterval(310))
+    try require(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("\(second).image").path),
+      "listing must prune an expired image when no preview owns it")
   }
 
   private static func checkPreviewLifetime(root: URL, time: Date) throws {
