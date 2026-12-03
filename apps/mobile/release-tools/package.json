@@ -12,6 +12,15 @@
     "eas-cli": {
       "node-forge": "1.4.4",
       "tar": "8.0.3"
+    },
+    "@expo/bunyan": {
+      "uuid": "11.1.1"
+    },
+    "@expo/rudder-sdk-node": {
+      "uuid": "11.1.1"
+    },
+    "xcode": {
+      "uuid": "11.1.1"
     }
   }
 }
