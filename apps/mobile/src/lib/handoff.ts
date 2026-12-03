@@ -1,11 +1,13 @@
 import * as SecureStore from 'expo-secure-store';
 import * as Device from 'expo-device';
+import { assertPairAttempt, isExpiredPairLookup } from './pair-status';
 
 const MOBILE_IDENTITY_KEY = 'qr-scan-handoff-credential';
 const HANDOFF_ORIGIN = process.env.EXPO_PUBLIC_HANDOFF_ORIGIN ?? 'https://qr.snkisk.com';
 
 export type PairCredential = {
   code: string;
+  attemptId?: string;
   receiverId: string;
   token: string;
   role: 'mobile';
@@ -35,7 +37,7 @@ export type HandoffReceipt = {
   handoffs: (HandoffTarget & { status?: 'pending' | 'acknowledged' | 'expired' })[];
 };
 
-type ApiError = Error & { code?: string };
+type ApiError = Error & { code?: string; status?: number };
 
 export async function claimPair(code: string, label: string, identity?: MobileIdentity | null): Promise<PairCredential> {
   return request(`/api/v1/pairs/${encodeURIComponent(code)}/claim`, {
@@ -47,19 +49,45 @@ export async function claimPair(code: string, label: string, identity?: MobileId
 export async function confirmPair(credential: PairCredential) {
   const response = await request(`/api/v1/pairs/${encodeURIComponent(credential.code)}/confirm`, {
     method: 'POST',
-    body: { role: 'mobile', token: credential.token },
+    body: { role: 'mobile', token: credential.token, attemptId: credential.attemptId },
   });
-  if (response.status === 'paired') await saveMobileIdentity({ receiverId: credential.receiverId, token: credential.token, label: mobileDeviceLabel() });
+  assertPairAttempt(credential.attemptId, response.attemptId);
+  if (response.status === 'paired') await savePairedMobileIdentity(credential);
   return response as { status: PairCredential['status']; phrase: string; peerConfirmed: boolean };
 }
 
 export async function getPairStatus(credential: PairCredential) {
   const response = await request(`/api/v1/pairs/${encodeURIComponent(credential.code)}/status`, {
-    headers: { Authorization: `Bearer ${credential.token}`, 'X-QR-Role': 'mobile' },
+    headers: {
+      Authorization: `Bearer ${credential.token}`,
+      'X-QR-Role': 'mobile',
+      ...(credential.attemptId === undefined ? {} : { 'X-QR-Pair-Attempt': credential.attemptId }),
+    },
+  }).then((reply) => {
+    assertPairAttempt(credential.attemptId, reply.attemptId);
+    return reply;
+  }).catch((error: unknown) => {
+    const isPending = credential.status === undefined || credential.status === 'pending';
+    if (!isPending || !isExpiredPairLookup(error, credential.expiresAt)) throw error;
+    return { status: 'expired', peerLabel: null, selfConfirmed: false, peerConfirmed: false };
   });
-  const updated = { ...credential, ...response, role: 'mobile' as const };
-  if (updated.status === 'paired') await saveMobileIdentity({ receiverId: updated.receiverId, token: updated.token, label: mobileDeviceLabel() });
-  return updated as PairCredential & { peerLabel: string | null; peerConfirmed: boolean; selfConfirmed: boolean };
+  if (response.status === 'paired'
+    && (response.code !== credential.code || response.receiverId !== credential.receiverId)) {
+    throw apiError('unauthorized');
+  }
+  return {
+    ...credential,
+    status: response.status as PairCredential['status'],
+    peerLabel: typeof response.peerLabel === 'string' ? response.peerLabel : null,
+    peerConfirmed: response.peerConfirmed === true,
+    selfConfirmed: response.selfConfirmed === true,
+  };
+}
+
+export async function savePairedMobileIdentity(credential: PairCredential) {
+  const identity = { receiverId: credential.receiverId, token: credential.token, label: mobileDeviceLabel() };
+  await saveMobileIdentity(identity);
+  return identity;
 }
 
 export async function sendHandoff(data: string): Promise<HandoffReceipt> {
@@ -152,11 +180,11 @@ async function request(path: string, options: { method?: string; headers?: Recor
     throw apiError('network');
   }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw apiError(typeof data.error === 'string' ? data.error : 'request_failed');
+  if (!response.ok) throw apiError(typeof data.error === 'string' ? data.error : 'request_failed', response.status);
   return data;
 }
 
-function apiError(code: string): ApiError {
+function apiError(code: string, status?: number): ApiError {
   const message = ({
     network: 'PC連携サービスへ接続できません。ネットワークと設定を確認してください。',
     expired: '連携コードの有効期限が切れました。PCで新しいコードを表示してください。',
@@ -165,5 +193,5 @@ function apiError(code: string): ApiError {
     not_paired: '先にPCと連携してください。',
     delivery_failed: 'PCへの送信を完了できませんでした。もう一度試してください。',
   } as Record<string, string>)[code] ?? 'PC連携を完了できませんでした。';
-  return Object.assign(new Error(message), { code });
+  return Object.assign(new Error(message), { code, status });
 }
