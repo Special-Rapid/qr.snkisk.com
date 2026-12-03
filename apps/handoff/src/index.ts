@@ -112,37 +112,63 @@ export class PairingRoom extends DurableObject<Env> {
 
   async alarm() {
     const now = Date.now();
-    const { session, expired } = await this.ctx.storage.transaction(async (transaction) => {
+    const { session, expired, reclaimable } = await this.ctx.storage.transaction(async (transaction) => {
       const attempts = await transaction.get<number[]>(this.attemptsKey);
       if (attempts) {
         const deadline = Math.max(...attempts) + RATE_WINDOW_MS;
         if (deadline > now) await transaction.setAlarm(deadline);
         else await transaction.delete(this.attemptsKey);
-        return { session: null, expired: false };
+        return { session: null, expired: false, reclaimable: false };
       }
-      let session = await transaction.get<PairSession>(this.sessionKey) ?? null;
+      const session = await transaction.get<PairSession>(this.sessionKey) ?? null;
       const expired = session?.status === "pending" && !session.persistingPair && session.expiresAt <= now;
-      if (expired && session) session.status = "expired";
-      if (session?.status === "expired" && !session.mobile && !session.persistingPair
-        && session.expiresAt + EXPIRED_PAIR_RETENTION_MS <= now) {
-        await transaction.delete(this.sessionKey);
-        session = null;
-      } else if (expired && session) {
+      if (expired && session) {
+        session.status = "expired";
         await transaction.put(this.sessionKey, session);
       }
+      const reclaimable = this.isReclaimableSession(session, now);
       const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
       const events = current.filter((event) => event.expiresAt > now);
       if (events.length !== current.length) await transaction.put(this.eventsKey, events);
       if (!session?.persistingPair) {
-        const next = this.nextAlarm(session, events);
+        const next = this.nextAlarm(reclaimable ? null : session, events);
         if (next !== null) await transaction.setAlarm(next);
       }
-      return { session, expired };
+      return { session, expired, reclaimable };
     });
+    if (reclaimable && session) await this.reclaimAbandonedSession(session.web.id);
     if (expired) this.broadcast({ type: "expired" });
     if (session?.persistingPair) {
       await this.finishPairing(session).catch(() => {});
     }
+  }
+
+  private isReclaimableSession(session: PairSession | null, now: number): boolean {
+    return session?.status === "expired" && !session.mobile && !session.persistingPair
+      && session.expiresAt + EXPIRED_PAIR_RETENTION_MS <= now;
+  }
+
+  private async reclaimAbandonedSession(expectedWebId: string): Promise<void> {
+    const result = await this.ctx.blockConcurrencyWhile(async () => {
+      try {
+        const session = await this.getSession();
+        if (session?.web.id !== expectedWebId || !this.isReclaimableSession(session, Date.now())) return null;
+
+        // A new generation writes the session and alarm together. Keep the
+        // recheck and deletion in one storage-only concurrency block.
+        const storage = this.ctx.storage;
+        const keys = await storage.list({ limit: 2 });
+        if (keys.size === 1 && keys.has(this.sessionKey) && await storage.getAlarm() === null) {
+          await storage.deleteAll();
+        } else {
+          await storage.delete(this.sessionKey);
+        }
+        return null;
+      } catch (error) {
+        return { error };
+      }
+    });
+    if (result) throw result.error;
   }
 
   private async rateLimit() {
