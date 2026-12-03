@@ -3,7 +3,6 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum QrScanImageDecoder {
-  private static let maximumFileBytes = 24 * 1024 * 1024
   private static let maximumSourcePixels = 32_000_000
   private static let maximumDecodedEdge = 4_096
   private static let maximumRasterBytes = 64 * 1024 * 1024
@@ -14,7 +13,7 @@ enum QrScanImageDecoder {
     guard url.isFileURL,
           let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
           file.isRegularFile == true,
-          let size = file.fileSize, size > 0, size <= maximumFileBytes,
+          let size = file.fileSize, size > 0, size <= SharedImageStorage.maximumImageBytes,
           let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
       return nil
     }

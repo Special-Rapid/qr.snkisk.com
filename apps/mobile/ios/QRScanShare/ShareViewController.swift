@@ -2,8 +2,7 @@ import UniformTypeIdentifiers
 import UIKit
 
 final class ShareViewController: UIViewController {
-  private let appGroup = "group.com.snkisk.qrscan"
-  private let directoryName = "shared-images"
+  private let sharedImages = SharedImageStorage.appGroupStorage()
   private let statusLabel = UILabel()
   private let spinner = UIActivityIndicatorView(style: .medium)
 
@@ -41,32 +40,43 @@ final class ShareViewController: UIViewController {
         return
       }
       do {
-        let token = try self.copyIntoSharedContainer(from: url)
-        let route = URL(string: "qrscan://share-image?token=\(token)")!
-        self.extensionContext?.open(route, completionHandler: { _ in
-          self.extensionContext?.completeRequest(returningItems: nil)
-        })
+        // NSItemProvider may unlink the temporary path when this callback
+        // returns. Keep a descriptor open for the background copy.
+        let source = try SharedImageStorage.openProviderImage(url)
+        DispatchQueue.global(qos: .userInitiated).async {
+          defer { try? source.close() }
+          do {
+            guard let storage = self.sharedImages else { throw CocoaError(.fileNoSuchFile) }
+            let token = try storage.store(source)
+            self.openStoredImage(token, storage: storage)
+          } catch {
+            self.finish(with: self.localized("画像を準備できませんでした。もう一度試してください。", "The image could not be prepared. Try again."))
+          }
+        }
       } catch {
         self.finish(with: self.localized("画像を準備できませんでした。もう一度試してください。", "The image could not be prepared. Try again."))
       }
     }
   }
 
-  private func copyIntoSharedContainer(from source: URL) throws -> String {
-    let resources = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-    guard resources.isRegularFile == true, let size = resources.fileSize,
-          size > 0, size <= 24 * 1024 * 1024 else {
-      throw CocoaError(.fileReadTooLarge)
+  private func openStoredImage(_ token: String, storage: SharedImageStorage) {
+    DispatchQueue.main.async {
+      guard let context = self.extensionContext else {
+        DispatchQueue.global(qos: .utility).async { _ = storage.remove(token) }
+        return
+      }
+      let route = URL(string: "qrscan://share-image?token=\(token)")!
+      context.open(route) { accepted in
+        if accepted {
+          DispatchQueue.main.async { context.completeRequest(returningItems: nil) }
+        } else {
+          DispatchQueue.global(qos: .utility).async {
+            _ = storage.remove(token)
+            DispatchQueue.main.async { context.completeRequest(returningItems: nil) }
+          }
+        }
+      }
     }
-    guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) else {
-      throw CocoaError(.fileNoSuchFile)
-    }
-    let directory = container.appendingPathComponent(directoryName, isDirectory: true)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let token = UUID().uuidString.lowercased()
-    let destination = directory.appendingPathComponent("\(token).image", isDirectory: false)
-    try FileManager.default.copyItem(at: source, to: destination)
-    return token
   }
 
   private func finish(with message: String) {
