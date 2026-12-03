@@ -76,6 +76,7 @@ export default function ScannerScreen() {
   const scanGeneration = useRef(0);
   const pinch = useRef<{ distance: number; zoom: number } | null>(null);
   const consumedImageInput = useRef<string | null>(null);
+  const retainedShareToken = useRef<string | null>(null);
   const selectedImageUri = typeof imageUri === 'string' && imageUri.startsWith('file://') ? imageUri : '';
   const imageInputKey = typeof shareToken === 'string' && shareToken ? `share:${shareToken}` : selectedImageUri ? `selected:${selectedImageUri}` : '';
   const imageInputPending = Boolean(imageInputKey) && phase === 'ready' && sharedImageState === 'idle' && !sharedImageUri;
@@ -219,6 +220,15 @@ export default function ScannerScreen() {
   }, [freezePreview, candidatePickNotice]);
 
   useEffect(() => {
+    if (process.env.EXPO_OS !== 'ios' || typeof shareToken !== 'string' || !shareToken) return;
+    return () => {
+      if (retainedShareToken.current !== shareToken) return;
+      retainedShareToken.current = null;
+      void deleteSharedImage(shareToken);
+    };
+  }, [shareToken]);
+
+  useEffect(() => {
     const token = typeof shareToken === 'string' ? shareToken : '';
     if (!imageInputKey) {
       consumedImageInput.current = null;
@@ -258,6 +268,10 @@ export default function ScannerScreen() {
         }
         setSharedImageState('idle');
         retainedForSelection = await beginPicker(nextCandidates, { width: recognition.width, height: recognition.height }, generation);
+        if (token && process.env.EXPO_OS === 'ios') {
+          if (!active || generation !== scanGeneration.current) retainedForSelection = false;
+          if (retainedForSelection) retainedShareToken.current = token;
+        }
       } catch {
         if (!active || generation !== scanGeneration.current) return;
         setPhase('ready');

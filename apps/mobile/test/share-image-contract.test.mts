@@ -38,17 +38,19 @@ test('iOS image sharing and Android one-frame screen capture route only a short-
 });
 
 test('shared-image recognition remains local, covers QR/barcodes and URL text, then removes the temporary copy', async () => {
-  const [scanner, nativeModule, androidStore, androidOcr, iosModule] = await Promise.all([
+  const [scanner, nativeModule, androidStore, androidOcr, iosModule, iosStorage] = await Promise.all([
     read('../src/app/index.tsx'),
     read('../modules/qr-scan-ocr/src/QrScanOcrModule.ts'),
     read('../modules/qr-scan-ocr/android/src/main/java/expo/modules/qrscanocr/ScreenCaptureStore.kt'),
     read('../modules/qr-scan-ocr/android/src/main/java/expo/modules/qrscanocr/QrScanOcrModule.kt'),
     read('../modules/qr-scan-ocr/ios/QrScanOcrModule.swift'),
+    read('../modules/qr-scan-ocr/ios/SharedImageStorage.swift'),
   ]);
   assert.match(scanner, /recognizeSharedImage/);
   assert.match(scanner, /collectBarcodeCandidates\(recognition\.barcodes\)/);
   assert.match(scanner, /collectOcrUrlCandidates\(recognition\.blocks\)/);
   assert.match(scanner, /deleteSharedImage\(token\)/);
+  assert.match(scanner, /retainedShareToken\.current !== shareToken[\s\S]*?deleteSharedImage\(shareToken\)/);
   assert.match(scanner, /<Image source=\{\{ uri: sharedImageUri \}\} resizeMode="contain"/);
   assert.match(scanner, /sharedImageUri \? 'contain' : 'cover'/);
   assert.match(scanner, /shareToken \|\| captureError \|\| imageUri/);
@@ -66,8 +68,8 @@ test('shared-image recognition remains local, covers QR/barcodes and URL text, t
   assert.match(androidOcr, /if \(barcodeTask\.isSuccessful\) barcodeTask\.result else null/);
   assert.match(androidOcr, /SHARED_IMAGE_RECOGNITION_FAILED/);
   assert.match(iosModule, /VNDetectBarcodesRequest/);
-  assert.match(iosModule, /containerURL\(forSecurityApplicationGroupIdentifier/);
-  assert.match(iosModule, /cleanupExpiredSharedImages/);
+  assert.match(iosModule, /storage\.openForPreview\(token\)/);
+  assert.match(iosStorage, /containerURL\(forSecurityApplicationGroupIdentifier/);
 });
 
 test('iOS image selection keeps processing local and enters the existing scanner candidate flow', async () => {
