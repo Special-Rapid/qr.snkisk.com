@@ -70,6 +70,16 @@ test('shared-image recognition remains local, covers QR/barcodes and URL text, t
   assert.match(iosModule, /cleanupExpiredSharedImages/);
 });
 
+test('the iOS scanner displays a bounded native preview for imported images', async () => {
+  const [scanner, iosModule] = await Promise.all([
+    read('../src/app/index.tsx'),
+    read('../modules/qr-scan-ocr/ios/QrScanOcrModule.swift'),
+  ]);
+  assert.match(scanner, /if \(process\.env\.EXPO_OS !== 'ios'\) setSharedImageUri\(uri\)/);
+  assert.match(scanner, /if \(process\.env\.EXPO_OS === 'ios'\) \{\s*if \(!recognition\.previewUri\) throw[^\n]+\n\s*setSharedImageUri\(recognition\.previewUri\)/);
+  assert.match(iosModule, /result\["previewUri"\] = QrScanImageDecoder\.previewDataURI\(for: cgImage\)/);
+});
+
 test('iOS image selection keeps processing local and enters the existing scanner candidate flow', async () => {
   const [route, settings, config, info] = await Promise.all([
     read('../src/app/image-scan.tsx'),

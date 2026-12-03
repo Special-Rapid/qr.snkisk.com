@@ -242,7 +242,7 @@ export default function ScannerScreen() {
       try {
         const uri = token ? await consumeSharedImage(token) : selectedImageUri;
         if (!active || generation !== scanGeneration.current) return;
-        setSharedImageUri(uri);
+        if (process.env.EXPO_OS !== 'ios') setSharedImageUri(uri);
         const recognition = await recognizeSharedImage(uri);
         if (!active || generation !== scanGeneration.current) return;
         const nextCandidates = dedupeCandidates([
@@ -255,6 +255,10 @@ export default function ScannerScreen() {
           setActionNotice(t.sharedImageNoResult);
           scanLocked.current = false;
           return;
+        }
+        if (process.env.EXPO_OS === 'ios') {
+          if (!recognition.previewUri) throw new Error('SHARED_IMAGE_PREVIEW_UNAVAILABLE');
+          setSharedImageUri(recognition.previewUri);
         }
         setSharedImageState('idle');
         retainedForSelection = await beginPicker(nextCandidates, { width: recognition.width, height: recognition.height }, generation);
