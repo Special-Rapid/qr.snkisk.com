@@ -21,6 +21,7 @@ beforeEach(async () => {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
       await state.storage.delete('attempts');
+      await state.storage.deleteAlarm();
     });
   }
 });
@@ -30,6 +31,40 @@ async function api(path: string, init: RequestInit = {}) {
 }
 
 describe('handoff Worker integration', () => {
+  it('expires stored rate-limit attempts without removing an active window', async () => {
+    const limiter = env.PAIR_DO.getByName('rate:fixture-idle-window');
+    const now = Date.now();
+    const recent = Array.from({ length: 20 }, () => now - 500);
+    const deadline = recent[0]! + 60_000;
+
+    await runInDurableObject(limiter, async (instance, state) => {
+      await state.storage.put('attempts', recent);
+      await instance.alarm();
+      expect(await state.storage.get('attempts')).toEqual(recent);
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      await state.storage.deleteAlarm();
+    });
+
+    const limited = await limiter.fetch('https://pair.internal/rate', { method: 'POST' });
+    expect(limited.status).toBe(429);
+    await runInDurableObject(limiter, async (instance, state) => {
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      await state.storage.put('attempts', [now - 60_001]);
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      await instance.alarm();
+      expect(await state.storage.get('attempts')).toBeUndefined();
+    });
+
+    const allowed = await limiter.fetch('https://pair.internal/rate', { method: 'POST' });
+    expect(allowed.status).toBe(200);
+    await runInDurableObject(limiter, async (_room, state) => {
+      const attempts = await state.storage.get<number[]>('attempts');
+      expect(attempts).toHaveLength(1);
+      expect(await state.storage.getAlarm()).toBe(attempts![0]! + 60_000);
+    });
+  });
+
   it('limits the bytes read for a public JSON request', async () => {
     const response = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'x'.repeat(32 * 1024) }) });
     expect(response.status).toBe(413);

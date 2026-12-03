@@ -63,6 +63,7 @@ const CONNECTOR_CONNECTION_ACTIONS = new Set(["connector-link", "connector-healt
 const MAX_HANDOFF_REQUEST_BYTES = 32 * 1024;
 const MAX_PENDING_HANDOFFS = 64;
 const MAX_ACTIVE_PAIRINGS = 20;
+const RATE_WINDOW_MS = 60_000;
 const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const MAX_RETAINED_HANDOFFS = 256;
@@ -82,6 +83,7 @@ function approvedConnectorExtension(env: Env): string | null {
 
 
 export class PairingRoom extends DurableObject<Env> {
+  private readonly attemptsKey = "attempts";
   private readonly sessionKey = "pair-session";
   private readonly eventsKey = "handoff-events";
   private pairingWrite: Promise<PairSession | null> | null = null;
@@ -110,6 +112,13 @@ export class PairingRoom extends DurableObject<Env> {
   async alarm() {
     const now = Date.now();
     const { session, expired } = await this.ctx.storage.transaction(async (transaction) => {
+      const attempts = await transaction.get<number[]>(this.attemptsKey);
+      if (attempts) {
+        const deadline = Math.max(...attempts) + RATE_WINDOW_MS;
+        if (deadline > now) await transaction.setAlarm(deadline);
+        else await transaction.delete(this.attemptsKey);
+        return { session: null, expired: false };
+      }
       const session = await transaction.get<PairSession>(this.sessionKey) ?? null;
       const expired = session?.status === "pending" && !session.persistingPair && session.expiresAt <= now;
       if (expired) {
@@ -134,11 +143,17 @@ export class PairingRoom extends DurableObject<Env> {
   private async rateLimit() {
     const now = Date.now();
     const allowed = await this.ctx.storage.transaction(async (transaction) => {
-      const values = (await transaction.get<number[]>("attempts")) ?? [];
-      const attempts = values.filter((timestamp) => timestamp > now - 60_000);
-      if (attempts.length >= 20) return false;
-      await transaction.put("attempts", [...attempts, now]);
-      return true;
+      const values = (await transaction.get<number[]>(this.attemptsKey)) ?? [];
+      const attempts = values.filter((timestamp) => timestamp > now - RATE_WINDOW_MS);
+      const accepted = attempts.length < 20;
+      if (accepted) attempts.push(now);
+      if (accepted || attempts.length !== values.length) {
+        await transaction.put(this.attemptsKey, attempts);
+      }
+      if (accepted || await transaction.getAlarm() === null) {
+        await transaction.setAlarm(Math.max(...attempts) + RATE_WINDOW_MS);
+      }
+      return accepted;
     });
     return allowed ? json({ ok: true }) : json({ error: "rate_limited" }, 429);
   }
