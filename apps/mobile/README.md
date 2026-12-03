@@ -14,11 +14,14 @@ Expo Goで表示されたQRコードを読み取ると、iOS／Androidの実機�
 
 ## EASビルド
 
-`eas.json` にdevelopment／preview／productionプロファイルを用意しています。Expoへログイン後、次のコマンドでビルドできます。
+Install the locked EAS CLI from `apps/mobile` before signing in to Expo. Use the local binary for the release commands.
 
 ```sh
-npx eas-cli@latest build --platform ios --profile production
-npx eas-cli@latest build --platform android --profile production
+npm --prefix release-tools ci --include=dev
+./release-tools/node_modules/.bin/eas --version
+./release-tools/node_modules/.bin/eas login
+./release-tools/node_modules/.bin/eas build --platform ios --profile production
+./release-tools/node_modules/.bin/eas build --platform android --profile production
 ```
 
 初回のEASプロジェクト初期化、Apple Developer・Google Play Consoleの資格情報、ストア提出情報はユーザー所有のアカウントで設定してください。

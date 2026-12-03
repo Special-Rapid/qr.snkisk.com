@@ -1,11 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
-import { deliverHandoffPush, handoffDeliveryRoute, sendHandoffPush, type DeliveryChannel } from "./push";
+import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
 type Env = {
   ASSETS: Fetcher;
   DB: D1Database;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
+  APPROVED_CHROME_EXTENSION_ID?: string;
+  CONNECTOR_RUNTIME_V2?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -25,6 +27,9 @@ type PairSession = {
   status: "pending" | "paired" | "expired" | "revoked";
   web: SessionReceiver;
   mobile?: SessionReceiver;
+  persistingPair?: boolean;
+  pairRetryCount?: number;
+  pairRetryAt?: number;
 };
 
 type HandoffEvent = {
@@ -52,12 +57,34 @@ type ConnectorAttachment = { role: "connector"; connectorId: string };
 
 const CONNECTOR_LINK_TTL_MS = 60_000;
 const CONNECTOR_PROTOCOL_PREFIX = "qr-scan.";
+const CONNECTOR_LINK_PROTOCOL = "chrome-runtime";
+const CONNECTOR_LINK_PREFIX = "runtime.";
+const CONNECTOR_CONNECTION_ACTIONS = new Set(["connector-link", "connector-health", "connector-events", "connector-ws"]);
+const MAX_HANDOFF_REQUEST_BYTES = 32 * 1024;
+const MAX_PENDING_HANDOFFS = 64;
+const MAX_ACTIVE_PAIRINGS = 20;
+const PAIR_PERSIST_RETRY_MS = 5_000;
+const MAX_PAIR_PERSIST_ATTEMPTS = 5;
+const MAX_RETAINED_HANDOFFS = 256;
+const MAX_HANDOFF_QUEUE_BYTES = 1024 * 1024;
+const MAX_WEB_PUSH_CHANNELS = 4;
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+
+// null preserves legacy compatibility; an invalid configured ID in strict
+// mode matches no extension.
+function approvedConnectorExtension(env: Env): string | null {
+  if (env.CONNECTOR_RUNTIME_V2 === "false") return null;
+  if (env.CONNECTOR_RUNTIME_V2 !== "true") return "";
+  const extensionId = env.APPROVED_CHROME_EXTENSION_ID ?? "";
+  return isExtensionId(extensionId) ? extensionId : "";
+}
+
 
 export class PairingRoom extends DurableObject<Env> {
   private readonly sessionKey = "pair-session";
   private readonly eventsKey = "handoff-events";
+  private pairingWrite: Promise<PairSession | null> | null = null;
 
   async fetch(request: Request) {
     const url = new URL(request.url);
@@ -81,33 +108,42 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   async alarm() {
-    const session = await this.getSession();
-    const events = await this.getEvents();
     const now = Date.now();
-    if (session && session.status === "pending" && session.expiresAt <= now) {
-      session.status = "expired";
-      await this.saveSession(session);
-      this.broadcast({ type: "expired" });
+    const { session, expired } = await this.ctx.storage.transaction(async (transaction) => {
+      const session = await transaction.get<PairSession>(this.sessionKey) ?? null;
+      const expired = session?.status === "pending" && !session.persistingPair && session.expiresAt <= now;
+      if (expired) {
+        session.status = "expired";
+        await transaction.put(this.sessionKey, session);
+      }
+      const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
+      const events = current.filter((event) => event.expiresAt > now);
+      if (events.length !== current.length) await transaction.put(this.eventsKey, events);
+      if (!session?.persistingPair) {
+        const next = this.nextAlarm(session, events);
+        if (next !== null) await transaction.setAlarm(next);
+      }
+      return { session, expired };
+    });
+    if (expired) this.broadcast({ type: "expired" });
+    if (session?.persistingPair) {
+      await this.finishPairing(session).catch(() => {});
     }
-    const freshEvents = events.filter((event) => event.expiresAt > now);
-    await this.saveEvents(freshEvents);
-    await this.scheduleAlarm(session, freshEvents);
   }
 
   private async rateLimit() {
     const now = Date.now();
-    const windowStart = now - 60_000;
-    const values = (await this.ctx.storage.get<number[]>("attempts")) ?? [];
-    const attempts = values.filter((timestamp) => timestamp > windowStart);
-    if (attempts.length >= 20) return json({ error: "rate_limited" }, 429);
-    attempts.push(now);
-    await this.ctx.storage.put("attempts", attempts);
-    return json({ ok: true });
+    const allowed = await this.ctx.storage.transaction(async (transaction) => {
+      const values = (await transaction.get<number[]>("attempts")) ?? [];
+      const attempts = values.filter((timestamp) => timestamp > now - 60_000);
+      if (attempts.length >= 20) return false;
+      await transaction.put("attempts", [...attempts, now]);
+      return true;
+    });
+    return allowed ? json({ ok: true }) : json({ error: "rate_limited" }, 429);
   }
 
   private async create(body: Record<string, unknown>) {
-    const existing = await this.getSession();
-    if (existing && existing.status === "pending" && existing.expiresAt > Date.now()) return json({ error: "code_in_use" }, 409);
     const code = normalizePairCode(String(body.code ?? ""));
     if (!code) return json({ error: "invalid_code" }, 400);
 
@@ -119,8 +155,15 @@ export class PairingRoom extends DurableObject<Env> {
       status: "pending",
       web: { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body.label, "このブラウザ"), confirmed: false }
     };
-    await this.saveSession(session);
-    await this.scheduleAlarm(session, []);
+    const created = await this.ctx.storage.transaction(async (transaction) => {
+      const existing = await transaction.get<PairSession>(this.sessionKey);
+      if (existing && (existing.status === "paired" || existing.status === "revoked" || existing.persistingPair
+        || (existing.status === "pending" && existing.expiresAt > Date.now()))) return false;
+      await transaction.put(this.sessionKey, session);
+      await transaction.setAlarm(session.expiresAt);
+      return true;
+    });
+    if (!created) return json({ error: "code_in_use" }, 409);
     return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, token });
   }
 
@@ -141,25 +184,117 @@ export class PairingRoom extends DurableObject<Env> {
       token = createOpaqueToken();
       session.mobile = { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body.label, "このスマホ"), confirmed: false };
     }
-    await this.saveSession(session);
+    const saved = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      if (current?.status !== "pending" || current.web.id !== session.web.id || current.expiresAt <= Date.now()) return "expired";
+      if (current.mobile) return "already_claimed";
+      current.mobile = session.mobile;
+      await transaction.put(this.sessionKey, current);
+      return "claimed";
+    });
+    if (saved !== "claimed") return json({ error: saved }, saved === "expired" ? 410 : 409);
     this.broadcast({ type: "claimed", phrase: session.phrase, mobileLabel: session.mobile.label });
     return json({ code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.mobile.id, token });
   }
 
   private async confirm(body: Record<string, unknown>) {
-    const session = await this.requirePendingSession();
-    if (session instanceof Response) return session;
-    const receiver = await this.authorizeSessionReceiver(session, body);
-    if (!receiver) return json({ error: "unauthorized" }, 401);
-    receiver.confirmed = true;
-    if (session.web.confirmed && session.mobile?.confirmed) {
-      session.status = "paired";
-      await this.persistPair(session);
-      this.broadcast({ type: "paired", phrase: session.phrase, webLabel: session.web.label, mobileLabel: session.mobile.label });
+    const stored = await this.getSession();
+    if (!stored) return json({ error: "not_found" }, 404);
+    const authenticated = await this.authorizeSessionReceiver(stored, body);
+    if (!authenticated) return json({ error: "unauthorized" }, 401);
+    const session = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      const receiver = body.role === "web" ? current?.web : current?.mobile;
+      if (!current || receiver?.id !== authenticated.id) return null;
+      if (current.status === "paired") return current;
+      const now = Date.now();
+      if (current.status !== "pending" || (!current.persistingPair && current.expiresAt <= now)) return null;
+      if (!current.persistingPair && (current.pairRetryAt ?? 0) > now) return current;
+
+      receiver.confirmed = true;
+      if (current.web.confirmed && current.mobile?.confirmed && !current.persistingPair) {
+        current.persistingPair = true;
+        current.pairRetryCount ??= 0;
+        current.pairRetryAt = now;
+        await transaction.setAlarm(current.pairRetryAt + PAIR_PERSIST_RETRY_MS);
+      }
+      await transaction.put(this.sessionKey, current);
+      return current;
+    });
+    if (!session) return json({ error: "expired" }, 410);
+    if (!session.persistingPair) {
+      if (session.status === "pending" && session.pairRetryAt !== undefined) {
+        return json({ error: "pair_limit_or_unavailable" }, 409);
+      }
+      return json({ status: session.status, phrase: session.phrase, peerConfirmed: session.web.confirmed && session.mobile?.confirmed });
     }
-    await this.saveSession(session);
-    await this.scheduleAlarm(session, await this.getEvents());
-    return json({ status: session.status, phrase: session.phrase, peerConfirmed: session.web.confirmed && session.mobile?.confirmed });
+    try {
+      const complete = await this.finishPairing(session, true);
+      const paired = complete ?? await this.getSession();
+      if (!paired || paired.web.id !== session.web.id || (!complete && paired.status !== "paired")) {
+        return json({ error: "pairing_retry_pending" }, 503);
+      }
+      if (paired.status !== "paired") return json({ error: "pair_limit_or_unavailable" }, 409);
+      return json({ status: paired.status, phrase: paired.phrase, peerConfirmed: true });
+    } catch {
+      return json({ error: "pairing_retry_pending" }, 503);
+    }
+  }
+
+  private finishPairing(session: PairSession, explicit = false): Promise<PairSession | null> {
+    this.pairingWrite ??= this.commitPairing(session, explicit).finally(() => { this.pairingWrite = null; });
+    return this.pairingWrite;
+  }
+
+  private async commitPairing(session: PairSession, explicit: boolean): Promise<PairSession | null> {
+    const attempt = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id
+        || current.status !== "pending" || !current.persistingPair) return null;
+
+      const retries = current.pairRetryCount ?? 0;
+      if (retries >= MAX_PAIR_PERSIST_ATTEMPTS && !explicit) {
+        await transaction.deleteAlarm();
+        return null;
+      }
+      const now = Date.now();
+      const retryAt = current.pairRetryAt ?? 0;
+      if (retryAt > now) {
+        if (retries < MAX_PAIR_PERSIST_ATTEMPTS) await transaction.setAlarm(retryAt);
+        return null;
+      }
+      current.pairRetryCount = Math.min(retries + 1, MAX_PAIR_PERSIST_ATTEMPTS);
+      current.pairRetryAt = now + Math.min(60_000, PAIR_PERSIST_RETRY_MS * 2 ** retries);
+      if (current.pairRetryCount < MAX_PAIR_PERSIST_ATTEMPTS) await transaction.setAlarm(current.pairRetryAt);
+      else await transaction.deleteAlarm();
+      await transaction.put(this.sessionKey, current);
+      return current;
+    });
+    if (!attempt) return null;
+    const persisted = await this.persistPair(attempt);
+    const finalized = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id) return { session: null, notify: false };
+      if (current.status !== "pending" || !current.persistingPair) return { session: current, notify: false };
+      delete current.persistingPair;
+      const now = Date.now();
+      current.status = persisted ? "paired" : current.expiresAt <= now ? "expired" : "pending";
+      if (current.status === "pending") {
+        current.pairRetryAt = Math.max(current.pairRetryAt ?? 0, now + PAIR_PERSIST_RETRY_MS);
+        await transaction.setAlarm(current.expiresAt);
+      } else {
+        delete current.pairRetryCount;
+        delete current.pairRetryAt;
+        await transaction.deleteAlarm();
+      }
+      await transaction.put(this.sessionKey, current);
+      return { session: current, notify: persisted };
+    });
+    if (finalized.notify && finalized.session) {
+      const { phrase, web, mobile } = finalized.session;
+      this.broadcast({ type: "paired", phrase, webLabel: web.label, mobileLabel: mobile?.label });
+    }
+    return finalized.session;
   }
 
   private async status(request: Request) {
@@ -169,32 +304,57 @@ export class PairingRoom extends DurableObject<Env> {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
     const receiver = role === "web" ? session.web : role === "mobile" ? session.mobile : undefined;
     if (!receiver || receiver.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
-    if (session.status === "pending" && session.expiresAt <= Date.now()) {
-      session.status = "expired";
-      await this.saveSession(session);
-    }
+    const status = session.status === "pending" && !session.persistingPair && session.expiresAt <= Date.now()
+      ? "expired" : session.status;
     const mobileLabel = session.mobile ? (await this.env.DB.prepare("SELECT label FROM receivers WHERE id = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(session.mobile.id).first<{ label: string }>())?.label ?? session.mobile.label : null;
-    return json({ status: session.status, code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: receiver.id, selfConfirmed: receiver.confirmed, peerLabel: role === "web" ? mobileLabel : session.web.label, peerConfirmed: role === "web" ? session.mobile?.confirmed ?? false : session.web.confirmed });
+    return json({ status, code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: receiver.id, selfConfirmed: receiver.confirmed, peerLabel: role === "web" ? mobileLabel : session.web.label, peerConfirmed: role === "web" ? session.mobile?.confirmed ?? false : session.web.confirmed });
   }
 
   private async createHandoff(body: Record<string, unknown>) {
-    const session = await this.getSession();
-    if (!session || session.status !== "paired" || !session.mobile) return json({ error: "not_paired" }, 409);
-    if (body.senderId !== session.mobile.id) return json({ error: "unauthorized" }, 401);
     const data = validatePayload(body.data);
     if (!data) return json({ error: "invalid_payload" }, 400);
-    const events = await this.getEvents();
-    const event = { id: crypto.randomUUID(), data, createdAt: Date.now(), expiresAt: Date.now() + HANDOFF_TTL_MS };
-    events.push(event);
-    await this.saveEvents(events);
+    const now = Date.now();
+    const event = { id: crypto.randomUUID(), data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
+    const saved = await this.ctx.storage.transaction(async (transaction) => {
+      const session = await transaction.get<PairSession>(this.sessionKey);
+      if (!session || session.status !== "paired" || !session.mobile) return { error: "not_paired", status: 409 } as const;
+      if (body.senderId !== session.mobile.id) return { error: "unauthorized", status: 401 } as const;
+      const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
+      const active = current.filter((item) => item.expiresAt > now);
+      if (active.length >= MAX_RETAINED_HANDOFFS || active.filter((item) => !item.acknowledgedAt).length >= MAX_PENDING_HANDOFFS) {
+        return { error: "queue_full", status: 429 } as const;
+      }
+      active.push(event);
+      if (new TextEncoder().encode(JSON.stringify(active)).byteLength > MAX_HANDOFF_QUEUE_BYTES) {
+        return { error: "queue_full", status: 429 } as const;
+      }
+      await transaction.put(this.eventsKey, active);
+      return { session, events: active };
+    });
+    if ("error" in saved) return json({ error: saved.error }, saved.status);
+    const { session, events } = saved;
     await this.scheduleAlarm(session, events);
-    const route = handoffDeliveryRoute({ web: this.ctx.getWebSockets("web").length, connector: this.ctx.getWebSockets("connector").length });
+    const webCount = this.ctx.getWebSockets("web").length;
+    const connectorSockets = webCount > 0
+      ? []
+      : await this.getActiveConnectorSockets(session.web.id).catch(() => []);
+    const route = handoffDeliveryRoute({ web: webCount, connector: connectorSockets.length });
     if (route === "web") {
       this.broadcast({ type: "handoff", event: publicEvent(event) }, "web");
     } else if (route === "connector") {
-      this.broadcast({ type: "handoff", eventId: event.id }, "connector");
+      const message = JSON.stringify({ type: "handoff", eventId: event.id });
+      let sent = false;
+      for (const socket of connectorSockets) {
+        try {
+          socket.send(message);
+          sent = true;
+        } catch {
+          socket.close(1001, "socket unavailable");
+        }
+      }
+      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     } else {
-      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event.id));
+      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     }
     return json({ event: publicEvent(event) }, 201);
   }
@@ -206,21 +366,29 @@ export class PairingRoom extends DurableObject<Env> {
     if (!eventId) return json({ error: "invalid_request" }, 400);
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
+      if (approvedConnectorExtension(this.env) === "") return json({ error: "connector_unavailable" }, 403);
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<{ id: string; token_hash: string }>();
+      const connector = await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>();
       if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     } else {
       const token = request.headers.get("x-qr-web-token") ?? "";
       if (session.web.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     }
-    const events = await this.getEvents();
-    const event = events.find((item) => item.id === eventId && item.expiresAt > Date.now());
-    if (!event) return json({ status: "expired", eventId });
-    if (!event.acknowledgedAt) {
-      event.acknowledgedAt = Date.now();
-      await this.saveEvents(events);
-    }
-    return json({ status: "acknowledged", eventId, acknowledgedAt: event.acknowledgedAt });
+    const acknowledgedAt = await this.ctx.storage.transaction(async (transaction) => {
+      const currentSession = await transaction.get<PairSession>(this.sessionKey);
+      if (currentSession?.status !== "paired" || currentSession.web.id !== session.web.id) return null;
+      const events = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
+      const now = Date.now();
+      const event = events.find((item) => item.id === eventId && item.expiresAt > now);
+      if (!event) return null;
+      if (!event.acknowledgedAt) {
+        event.acknowledgedAt = now;
+        await transaction.put(this.eventsKey, events);
+      }
+      return event.acknowledgedAt;
+    });
+    return acknowledgedAt === null ? json({ status: "expired", eventId })
+      : json({ status: "acknowledged", eventId, acknowledgedAt });
   }
 
   private async handoffStatus(body: Record<string, unknown>) {
@@ -237,12 +405,19 @@ export class PairingRoom extends DurableObject<Env> {
   private async revoke(body: Record<string, unknown>) {
     const session = await this.getSession();
     if (!session) return json({ error: "not_found" }, 404);
-    if (session.status !== "paired") return json({ error: "not_paired" }, 409);
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
+    if (session.status === "revoked") return json({ status: "revoked" });
+    if (session.status !== "paired") return json({ error: "not_paired" }, 409);
     session.status = "revoked";
-    await this.saveSession(session);
-    await this.saveEvents([]);
+    const revoked = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      if (current?.status !== "paired" || current.web.id !== session.web.id) return false;
+      await transaction.put(this.sessionKey, session);
+      await transaction.delete(this.eventsKey);
+      return true;
+    });
+    if (!revoked) return json({ error: "not_paired" }, 409);
     await this.ctx.storage.deleteAlarm();
     this.broadcast({ type: "revoked", by: receiver.label });
     for (const socket of this.ctx.getWebSockets()) socket.close(1000, "pair revoked");
@@ -259,19 +434,18 @@ export class PairingRoom extends DurableObject<Env> {
     const session = await this.getSession();
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
+      if (approvedConnectorExtension(this.env) === "") return json({ error: "connector_unavailable" }, 403);
       const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
-      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<{ id: string; token_hash: string }>() : null;
+      const connector = session ? await this.env.DB.prepare("SELECT id, token_hash FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<{ id: string; token_hash: string }>() : null;
       if (!session || session.status !== "paired" || !connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
       const requestedEventId = new URL(request.url).searchParams.get("event");
       const events = (await this.getEvents()).filter((event) => event.expiresAt > Date.now());
-      await this.saveEvents(events);
       return json({ events: (requestedEventId ? events.filter((event) => event.id === requestedEventId) : events).map(publicEvent) });
     }
     const requestUrl = new URL(request.url);
     const receiverId = requestUrl.searchParams.get("receiver");
     if (!session || session.status !== "paired" || (receiverId && receiverId !== session.web.id)) return json({ error: "unauthorized" }, 401);
     const events = (await this.getEvents()).filter((event) => event.expiresAt > Date.now());
-    await this.saveEvents(events);
     const requestedEventId = requestUrl.searchParams.get("event");
     return json({ events: (requestedEventId ? events.filter((event) => event.id === requestedEventId) : events).map(publicEvent) });
   }
@@ -294,15 +468,17 @@ export class PairingRoom extends DurableObject<Env> {
     if (typeof message !== "string") return socket.close(1003, "text only");
     const attachment = socket.deserializeAttachment() as ConnectorAttachment | { role: "web" } | null;
     if (attachment?.role === "connector") {
+      if (approvedConnectorExtension(this.env) === "") return socket.close(1008, "connector unavailable");
       await this.env.DB.prepare("UPDATE receiver_connectors SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL").bind(Date.now(), attachment.connectorId).run();
     }
   }
 
   private async connectorSocket(request: Request, session: PairSession | null) {
+    if (approvedConnectorExtension(this.env) === "") return json({ error: "connector_unavailable" }, 403);
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     const token = request.headers.get("x-qr-connector-token") ?? "";
     if (!session || session.status !== "paired" || !connectorId || !token) return json({ error: "unauthorized" }, 401);
-    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND revoked_at IS NULL").bind(connectorId, session.web.id).first<ConnectorRecord>();
+    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<ConnectorRecord>();
     if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -313,18 +489,38 @@ export class PairingRoom extends DurableObject<Env> {
     return new Response(null, { status: 101, headers: protocol ? { "sec-websocket-protocol": protocol } : undefined, webSocket: client });
   }
 
-  private async dispatchHandoffPush(receiverId: string, code: string, eventId: string) {
-    const channels = await this.env.DB.prepare("SELECT id, endpoint, p256dh, auth, kind FROM receiver_delivery_channels WHERE receiver_id = ? AND revoked_at IS NULL ORDER BY CASE kind WHEN 'extension_push' THEN 0 ELSE 1 END, updated_at DESC").bind(receiverId).all<DeliveryChannel>();
+  private async getActiveConnectorSockets(receiverId: string) {
+    const sockets = this.ctx.getWebSockets("connector");
+    if (!sockets.length || approvedConnectorExtension(this.env) === "") return [];
+    const connectors = await this.env.DB.prepare(
+      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL"
+    ).bind(receiverId, approvedConnectorExtension(this.env)).all<{ id: string }>();
+    const active = new Set(connectors.results.map((connector) => connector.id));
+    return sockets.filter((socket) => {
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      return attachment?.role === "connector" && active.has(attachment.connectorId);
+    });
+  }
+
+  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent) {
+    const deadline = Date.now() + PUSH_DELIVERY_MS;
+    const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind, ch.updated_at FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id <> '' AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC, ch.id LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
-      (channel) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, eventId, code),
-      async (channel) => { await this.env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(Date.now(), channel.id).run(); }
+      (channel, deadline) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt, deadline),
+      async (channel) => { await this.env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE id = ? AND receiver_id = ? AND updated_at = ? AND revoked_at IS NULL").bind(Date.now(), channel.id, receiverId, channel.updated_at).run(); },
+      deadline
     );
   }
 
   private broadcast(message: Record<string, unknown>, tag?: string) {
     const encoded = JSON.stringify(message);
+    const connectorDisabled = approvedConnectorExtension(this.env) === "";
     for (const socket of this.ctx.getWebSockets(tag)) {
+      if (connectorDisabled && (socket.deserializeAttachment() as ConnectorAttachment | null)?.role === "connector") {
+        socket.close(1008, "connector unavailable");
+        continue;
+      }
       try { socket.send(encoded); } catch { socket.close(1001, "socket unavailable"); }
     }
   }
@@ -343,24 +539,51 @@ export class PairingRoom extends DurableObject<Env> {
     return receiver && receiver.tokenHash === await hashToken(token) ? receiver : null;
   }
 
-  private async persistPair(session: PairSession) {
-    if (!session.mobile) return;
+  private async persistPair(session: PairSession): Promise<boolean> {
+    const mobile = session.mobile;
+    if (!mobile) return false;
     const now = Date.now();
-    await this.env.DB.batch([
-      this.env.DB.prepare("INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at) VALUES (?, ?, 'web', ?, ?)").bind(session.web.id, session.web.tokenHash, session.web.label, now),
-      this.env.DB.prepare("INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at) VALUES (?, ?, 'mobile', ?, ?)").bind(session.mobile.id, session.mobile.tokenHash, session.mobile.label, now),
-      this.env.DB.prepare("INSERT OR IGNORE INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at) VALUES (?, ?, ?, ?)").bind(session.code, session.web.id, session.mobile.id, now)
+    const quotaAvailable = `NOT EXISTS(
+      SELECT 1 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+      WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
+      LIMIT 1 OFFSET ?
+    )`;
+    const results = await this.env.DB.batch([
+      this.env.DB.prepare(`INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at)
+        SELECT ?, ?, 'web', ?, ? WHERE ${quotaAvailable}
+          AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?)`)
+        .bind(session.web.id, session.web.tokenHash, session.web.label, now, mobile.id, MAX_ACTIVE_PAIRINGS - 1, session.code),
+      this.env.DB.prepare(`INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at)
+        SELECT ?, ?, 'mobile', ?, ? WHERE EXISTS (SELECT 1 FROM receivers WHERE id = ? AND revoked_at IS NULL)`)
+        .bind(mobile.id, mobile.tokenHash, mobile.label, now, session.web.id),
+      this.env.DB.prepare(`INSERT OR IGNORE INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at)
+        SELECT ?, w.id, m.id, ? FROM receivers w, receivers m
+        WHERE w.id = ? AND w.token_hash = ? AND w.kind = 'web' AND w.revoked_at IS NULL
+          AND m.id = ? AND m.token_hash = ? AND m.kind = 'mobile' AND m.revoked_at IS NULL
+          AND ${quotaAvailable}`)
+        .bind(session.code, now, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
+      this.env.DB.prepare(`SELECT p.id FROM pairings p
+        JOIN receivers w ON w.id = p.web_receiver_id JOIN receivers m ON m.id = p.mobile_receiver_id
+        WHERE p.id = ? AND w.id = ? AND w.token_hash = ? AND m.id = ? AND m.token_hash = ?
+          AND p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL`)
+        .bind(session.code, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash)
     ]);
+    return results[3].results.length === 1;
   }
 
   private async getSession() { return (await this.ctx.storage.get<PairSession>(this.sessionKey)) ?? null; }
-  private async saveSession(session: PairSession) { await this.ctx.storage.put(this.sessionKey, session); }
   private async getEvents() { return (await this.ctx.storage.get<HandoffEvent[]>(this.eventsKey)) ?? []; }
-  private async saveEvents(events: HandoffEvent[]) { await this.ctx.storage.put(this.eventsKey, events); }
-  private async scheduleAlarm(session: PairSession | null, events: HandoffEvent[]) {
-    const deadlines = [session?.status === "pending" ? session.expiresAt : undefined, ...events.map((event) => event.expiresAt)].filter((value): value is number => typeof value === "number");
-    if (deadlines.length) await this.ctx.storage.setAlarm(Math.min(...deadlines));
+  private nextAlarm(session: PairSession | null, events: HandoffEvent[]): number | null {
+    const deadlines = [session?.status === "pending" ? session.expiresAt : undefined, ...events.map((event) => event.expiresAt)]
+      .filter((value): value is number => typeof value === "number");
+    return deadlines.length ? Math.min(...deadlines) : null;
   }
+
+  private async scheduleAlarm(session: PairSession | null, events: HandoffEvent[]) {
+    const deadline = this.nextAlarm(session, events);
+    if (deadline !== null) await this.ctx.storage.setAlarm(deadline);
+  }
+
 }
 
 export default {
@@ -368,6 +591,36 @@ export default {
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
+
+    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
+    const action = match?.[2]?.toLowerCase() ?? "";
+    const connectorRequest = url.pathname === "/api/v1/connector-links/claim"
+      || CONNECTOR_CONNECTION_ACTIONS.has(action)
+      || ((action === "ack" || action === "events")
+        && (url.searchParams.has("connector") || request.headers.has("x-qr-connector-id")));
+    if (connectorRequest && approvedConnectorExtension(env) === "") {
+      return withCors(json({ error: "connector_unavailable" }, 403), request);
+    }
+
+    if (request.method === "POST") {
+      const rejected = checkHandoffPostPrerequisites(request, env, url, match);
+      if (rejected) return withCors(rejected, request);
+
+      const pairAttempt = url.pathname === "/api/v1/pairs" || match?.[2] === "claim";
+      const sendAttempt = url.pathname === "/api/v1/handoffs";
+      const subscriptionAttempt = url.pathname === "/api/v1/connector-links/claim" || match?.[2] === "push-subscriptions";
+      if (pairAttempt || sendAttempt || subscriptionAttempt) {
+        const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+        const key = pairAttempt ? ip : `${sendAttempt ? "send" : "subscription"}:ip:${ip}`;
+        if (!await consumeRate(env, key)) return withCors(json({ error: "rate_limited" }, 429), request);
+      }
+
+      if (request.body) {
+        const bounded = await boundedHandoffRequest(request);
+        if (bounded instanceof Response) return withCors(bounded, request);
+        request = bounded;
+      }
+    }
 
     if (request.method === "GET" && url.pathname === "/api/v1/vapid-public-key") {
       return withCors(env.VAPID_PUBLIC_KEY ? json({ publicKey: env.VAPID_PUBLIC_KEY }) : json({ error: "push_unavailable" }, 503), request);
@@ -385,12 +638,6 @@ export default {
       return withCors(await updateMobileLabel(request, env), request);
     }
 
-    const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-    if (request.method === "POST" && (url.pathname === "/api/v1/pairs" || url.pathname.endsWith("/claim"))) {
-      const rate = await env.PAIR_DO.get(env.PAIR_DO.idFromName(`rate:${ip}`)).fetch("https://pair.internal/rate", { method: "POST" });
-      if (!rate.ok) return withCors(json({ error: "rate_limited" }, 429), request);
-    }
-
     if (request.method === "POST" && url.pathname === "/api/v1/pairs") {
       const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
       if (body.receiver === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
@@ -402,7 +649,6 @@ export default {
       return withCors(json({ error: "try_again" }, 503), request);
     }
 
-    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     if (match) {
       const code = normalizePairCode(match[1]);
       if (!code) return withCors(json({ error: "invalid_code" }, 400), request);
@@ -478,6 +724,84 @@ export default {
   }
 } satisfies ExportedHandler<Env>;
 
+function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pair: RegExpMatchArray | null): Response | null {
+  switch (url.pathname) {
+    case "/api/v1/pairs":
+      return null;
+    case "/api/v1/connector-links/claim": {
+      const extensionId = extensionOriginId(request);
+      if (!extensionId) return json({ error: "unauthorized" }, 401);
+      const approved = approvedConnectorExtension(env);
+      return approved !== null && extensionId !== approved ? json({ error: "unapproved_extension" }, 403) : null;
+    }
+    case "/api/v1/mobile/label":
+    case "/api/v1/handoffs":
+      return isOpaqueToken(bearerToken(request)) ? null : json({ error: "unauthorized" }, 401);
+    case "/api/v1/handoffs/status":
+      return isOpaqueToken(bearerToken(request)) ? null : json({ error: "invalid_request" }, 400);
+  }
+
+  if (!pair) return json({ error: "not_found" }, 404);
+  const code = normalizePairCode(pair[1]);
+  if (!code) return json({ error: "invalid_code" }, 400);
+
+  switch (pair[2]) {
+    case "claim":
+    case "confirm":
+    case "revoke":
+      // Deployed mobile clients send their pairing credential in the JSON.
+      return null;
+    case "ack": {
+      if (url.searchParams.get("connector") || request.headers.get("x-qr-connector-id")) {
+        return isOpaqueToken(bearerToken(request)) ? null : json({ error: "unauthorized" }, 401);
+      }
+      const webToken = cookieValue(request, `qr_pair_${code}`) || request.headers.get("x-qr-web-token") || "";
+      return isOpaqueToken(webToken) ? null : json({ error: "unauthorized" }, 401);
+    }
+    case "push-subscriptions":
+    case "connector-link":
+    case "connector-disconnect":
+      return isOpaqueToken(cookieValue(request, `qr_pair_${code}`)) ? null : json({ error: "unauthorized" }, 401);
+    default:
+      return json({ error: "not_found" }, 404);
+  }
+}
+
+async function boundedHandoffRequest(request: Request): Promise<Request | Response> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > MAX_HANDOFF_REQUEST_BYTES) {
+    return json({ error: "request_too_large" }, 413);
+  }
+
+  const reader = request.body!.getReader();
+  const bytes = new Uint8Array(MAX_HANDOFF_REQUEST_BYTES);
+  let size = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > bytes.byteLength - size) {
+        void reader.cancel().catch(() => {});
+        return json({ error: "request_too_large" }, 413);
+      }
+      bytes.set(value, size);
+      size += value.byteLength;
+    }
+    const headers = new Headers(request.headers);
+    headers.delete("content-length");
+    return new Request(request, { body: bytes.subarray(0, size), headers });
+  } catch {
+    return json({ error: "invalid_request" }, 400);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function consumeRate(env: Env, key: string): Promise<boolean> {
+  const room = env.PAIR_DO.get(env.PAIR_DO.idFromName(`rate:${key}`));
+  return (await room.fetch("https://pair.internal/rate", { method: "POST" })).ok;
+}
+
 async function sendHandoff(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
@@ -487,7 +811,9 @@ async function sendHandoff(request: Request, env: Env) {
   const tokenHash = await hashToken(token);
   const receiver = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(tokenHash).first<{ id: string }>();
   if (!receiver) return json({ error: "unauthorized" }, 401);
-  const pairings = await env.DB.prepare("SELECT p.id, r.label FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL").bind(receiver.id).all<{ id: string; label: string }>();
+  if (!await consumeRate(env, `send:receiver:${receiver.id}`)) return json({ error: "rate_limited" }, 429);
+  const pairings = await env.DB.prepare("SELECT p.id, r.label FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL ORDER BY p.created_at, p.id LIMIT ?").bind(receiver.id, MAX_ACTIVE_PAIRINGS + 1).all<{ id: string; label: string }>();
+  if (pairings.results.length > MAX_ACTIVE_PAIRINGS) return json({ error: "pair_limit_exceeded" }, 409);
   if (!pairings.results.length) return json({ error: "not_paired" }, 409);
   const deliveries = await Promise.all(pairings.results.map(async (pairing) => {
     const response = await pairStub(env, pairing.id).fetch("https://pair.internal/handoffs", jsonRequest({ senderId: receiver.id, data }));
@@ -504,7 +830,7 @@ async function sendHandoff(request: Request, env: Env) {
 async function handoffStatuses(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  if (!token || !body || !Array.isArray(body.handoffs) || body.handoffs.length === 0 || body.handoffs.length > 20) return json({ error: "invalid_request" }, 400);
+  if (!token || !body || !Array.isArray(body.handoffs) || body.handoffs.length === 0 || body.handoffs.length > MAX_ACTIVE_PAIRINGS) return json({ error: "invalid_request" }, 400);
   const mobile = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(await hashToken(token)).first<{ id: string }>();
   if (!mobile) return json({ error: "unauthorized" }, 401);
   const tracked = await Promise.all(body.handoffs.map(async (value) => {
@@ -546,10 +872,11 @@ async function mobileDevices(request: Request, env: Env) {
 async function saveWebPushSubscription(request: Request, env: Env, code: string, webToken: string) {
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
+  if (!await consumeRate(env, `subscription:receiver:${membership.receiverId}`)) return json({ error: "rate_limited" }, 429);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const subscription = parsePushSubscription(body?.subscription);
   if (!subscription) return json({ error: "invalid_subscription" }, 400);
-  await saveDeliveryChannel(env, membership.receiverId, "web_push", subscription);
+  if (!await saveWebPushChannel(env, membership.receiverId, subscription)) return json({ error: "push_subscription_unavailable" }, 409);
   return json({ status: "subscribed" }, 201);
 }
 
@@ -558,23 +885,29 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
   if (!membership) return json({ error: "unauthorized" }, 401);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const extensionId = typeof body?.extensionId === "string" ? body.extensionId : "";
-  if (!isExtensionId(extensionId)) return json({ error: "invalid_extension" }, 400);
-  const token = createOpaqueToken();
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (!isExtensionId(extensionId) || (direct && body?.delivery !== CONNECTOR_LINK_PROTOCOL)) {
+    return json({ error: "invalid_extension" }, 400);
+  }
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  const token = (direct ? CONNECTOR_LINK_PREFIX : "") + createOpaqueToken();
   const now = Date.now();
   await env.DB.prepare("INSERT INTO connector_link_tokens (token_hash, receiver_id, pairing_id, extension_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
-  return json({ token, expiresAt: now + CONNECTOR_LINK_TTL_MS });
+  return json({ token, delivery: direct ? CONNECTOR_LINK_PROTOCOL : "page-bridge", expiresAt: now + CONNECTOR_LINK_TTL_MS });
 }
 
 async function connectorStatus(env: Env, code: string, webToken: string) {
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId).first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
+  if (approvedConnectorExtension(env) === "") return json({ connector: null });
+  const connector = await env.DB.prepare("SELECT id, extension_id, label, created_at, last_seen_at FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL ORDER BY last_seen_at DESC LIMIT 1").bind(membership.receiverId, approvedConnectorExtension(env)).first<{ id: string; extension_id: string; label: string; created_at: number; last_seen_at: number }>();
   return json({ connector: connector ? { id: connector.id, extensionId: connector.extension_id, label: connector.label, createdAt: connector.created_at, lastSeenAt: connector.last_seen_at } : null });
 }
 
 async function connectorHealth(env: Env, code: string, connectorId: string, token: string) {
   if (!connectorId || !token) return json({ error: "unauthorized" }, 401);
-  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), code).first<{ id: string }>();
+  const connector = await env.DB.prepare("SELECT c.id FROM receiver_connectors c JOIN receivers r ON r.id = c.receiver_id JOIN pairings p ON p.web_receiver_id = r.id WHERE c.id = ? AND c.token_hash = ? AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL AND r.revoked_at IS NULL AND p.id = ? AND p.revoked_at IS NULL").bind(connectorId, await hashToken(token), approvedConnectorExtension(env), code).first<{ id: string }>();
   return connector ? json({ status: "active" }) : json({ error: "unauthorized" }, 401);
 }
 
@@ -586,6 +919,7 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
   if (!isExtensionId(extensionId)) return json({ error: "invalid_extension" }, 400);
   const now = Date.now();
   await env.DB.batch([
+    env.DB.prepare("UPDATE connector_link_tokens SET used_at = ? WHERE receiver_id = ? AND extension_id = ? AND used_at IS NULL").bind(now, membership.receiverId, extensionId),
     env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE connector_id IN (SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL) AND revoked_at IS NULL").bind(now, membership.receiverId, extensionId),
     env.DB.prepare("UPDATE receiver_connectors SET revoked_at = ? WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(now, membership.receiverId, extensionId)
   ]);
@@ -594,44 +928,50 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
 }
 
 async function claimExtensionConnector(request: Request, env: Env) {
-  const extensionId = request.headers.get("origin")?.match(/^chrome-extension:\/\/([a-p]{32})$/)?.[1] ?? "";
+  const extensionId = extensionOriginId(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const token = typeof body?.token === "string" ? body.token : "";
   const subscription = parsePushSubscription(body?.subscription);
   if (!extensionId || !token || !subscription || body?.extensionId !== extensionId) return json({ error: "unauthorized" }, 401);
+  const approvedExtension = approvedConnectorExtension(env);
+  const direct = approvedExtension !== null;
+  if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
+  if (direct !== token.startsWith(CONNECTOR_LINK_PREFIX)) return json({ error: "link_expired" }, 410);
   const now = Date.now();
   const tokenHash = await hashToken(token);
-  const link = await env.DB.prepare("SELECT t.receiver_id, t.pairing_id, t.extension_id FROM connector_link_tokens t JOIN pairings p ON p.id = t.pairing_id JOIN receivers r ON r.id = t.receiver_id WHERE t.token_hash = ? AND t.expires_at > ? AND t.used_at IS NULL AND p.revoked_at IS NULL AND r.revoked_at IS NULL").bind(tokenHash, now).first<{ receiver_id: string; pairing_id: string; extension_id: string }>();
-  if (!link || link.extension_id !== extensionId) return json({ error: "link_expired" }, 410);
-  const consumed = await env.DB.prepare("UPDATE connector_link_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND EXISTS (SELECT 1 FROM pairings p JOIN receivers r ON r.id = connector_link_tokens.receiver_id WHERE p.id = connector_link_tokens.pairing_id AND p.revoked_at IS NULL AND r.revoked_at IS NULL)").bind(now, tokenHash, now).run();
-  if (consumed.meta.changes !== 1) return json({ error: "link_expired" }, 410);
+  const eligibleLink = "SELECT t.receiver_id, t.pairing_id FROM connector_link_tokens t JOIN pairings p ON p.id = t.pairing_id JOIN receivers r ON r.id = t.receiver_id WHERE t.token_hash = ?1 AND t.expires_at > ?2 AND t.extension_id = ?3 AND t.used_at IS NULL AND p.revoked_at IS NULL AND r.revoked_at IS NULL";
+  const link = await env.DB.prepare(eligibleLink).bind(tokenHash, now, extensionId).first<{ receiver_id: string; pairing_id: string }>();
+  if (!link) return json({ error: "link_expired" }, 410);
+  if (!await consumeRate(env, `subscription:receiver:${link.receiver_id}`)) return json({ error: "rate_limited" }, 429);
 
   const connectorId = crypto.randomUUID();
   const connectorToken = createOpaqueToken();
   const connectorTokenHash = await hashToken(connectorToken);
-  const activeConnector = await env.DB.prepare("SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = ? AND revoked_at IS NULL").bind(link.receiver_id, extensionId).first<{ id: string }>();
-  const statements: D1PreparedStatement[] = [];
-  if (activeConnector) {
-    statements.push(
-      env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE connector_id = ? AND revoked_at IS NULL").bind(now, activeConnector.id),
-      env.DB.prepare("UPDATE receiver_connectors SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, activeConnector.id)
-    );
-  }
-  statements.push(
-    env.DB.prepare("INSERT INTO receiver_connectors (id, receiver_id, token_hash, extension_id, label, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(connectorId, link.receiver_id, connectorTokenHash, extensionId, "Chrome connector", now, now),
-    env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL").bind(now, subscription.endpoint),
-    env.DB.prepare("INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) VALUES (?, ?, ?, 'extension_push', ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), link.receiver_id, connectorId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, now)
-  );
-  await env.DB.batch(statements);
+  // The link remains eligible only until the last statement in this atomic D1 batch.
+  const [, , inserted] = await env.DB.batch([
+    env.DB.prepare(`UPDATE receiver_delivery_channels SET revoked_at = ?2 WHERE connector_id IN (SELECT id FROM receiver_connectors WHERE receiver_id = ?4 AND extension_id = ?3 AND revoked_at IS NULL) AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, link.receiver_id),
+    env.DB.prepare(`UPDATE receiver_connectors SET revoked_at = ?2 WHERE receiver_id = ?4 AND extension_id = ?3 AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, link.receiver_id),
+    env.DB.prepare(`INSERT INTO receiver_connectors (id, receiver_id, token_hash, extension_id, label, created_at, last_seen_at) SELECT ?4, receiver_id, ?5, ?3, 'Chrome connector', ?2, ?2 FROM (${eligibleLink})`).bind(tokenHash, now, extensionId, connectorId, connectorTokenHash),
+    env.DB.prepare(`UPDATE receiver_delivery_channels SET revoked_at = ?2 WHERE endpoint = ?4 AND p256dh = ?5 AND auth = ?6 AND kind = 'extension_push' AND revoked_at IS NULL AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth),
+    env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) SELECT ?4, receiver_id, ?5, 'extension_push', ?6, ?7, ?8, ?2, ?2 FROM (${eligibleLink})`).bind(tokenHash, now, extensionId, crypto.randomUUID(), connectorId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth),
+    env.DB.prepare(`UPDATE connector_link_tokens SET used_at = ?2 WHERE token_hash = ?1 AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId)
+  ]);
+  if (inserted.meta.changes !== 1) return json({ error: "link_expired" }, 410);
   return json({ connector: { id: connectorId, token: connectorToken, code: link.pairing_id, extensionId } }, 201);
 }
 
-async function saveDeliveryChannel(env: Env, receiverId: string, kind: "web_push" | "extension_push", subscription: PushSubscriptionInput, connectorId?: string) {
+async function saveWebPushChannel(env: Env, receiverId: string, subscription: PushSubscriptionInput) {
   const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE endpoint = ? AND revoked_at IS NULL").bind(now, subscription.endpoint),
-    env.DB.prepare("INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(crypto.randomUUID(), receiverId, connectorId ?? null, kind, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, now)
-  ]);
+  const saved = await env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, kind, endpoint, p256dh, auth, created_at, updated_at)
+    SELECT ?1, ?2, 'web_push', ?3, ?4, ?5, ?6, ?6
+    WHERE EXISTS (SELECT 1 FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND endpoint = ?3 AND revoked_at IS NULL)
+      OR (SELECT COUNT(*) FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND revoked_at IS NULL) < ?7
+    ON CONFLICT(endpoint) WHERE revoked_at IS NULL DO UPDATE
+    SET receiver_id = excluded.receiver_id, p256dh = excluded.p256dh, auth = excluded.auth, updated_at = MAX(excluded.updated_at, receiver_delivery_channels.updated_at + 1)
+    WHERE receiver_delivery_channels.kind = 'web_push' AND (receiver_delivery_channels.receiver_id = excluded.receiver_id
+      OR (receiver_delivery_channels.p256dh = excluded.p256dh AND receiver_delivery_channels.auth = excluded.auth))`)
+    .bind(crypto.randomUUID(), receiverId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, MAX_WEB_PUSH_CHANNELS).run();
+  return saved.meta.changes === 1;
 }
 
 async function webMembership(env: Env, code: string, token: string) {
@@ -650,11 +990,15 @@ function parsePushSubscription(value: unknown): PushSubscriptionInput | null {
   const item = value as Record<string, unknown>;
   const endpoint = typeof item.endpoint === "string" ? item.endpoint : "";
   const keys = item.keys as Record<string, unknown> | undefined;
-  if (!endpoint.startsWith("https://") || endpoint.length > 4096 || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string" || keys.p256dh.length > 1024 || keys.auth.length > 512) return null;
+  if (!approvedPushEndpoint(endpoint) || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string" || keys.p256dh.length > 1024 || keys.auth.length > 512) return null;
   return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
 }
 
+function isOpaqueToken(value: string) { return /^[A-Za-z0-9_-]{43}$/.test(value); }
 function isExtensionId(value: string) { return /^[a-p]{32}$/.test(value); }
+function extensionOriginId(request: Request) {
+  return request.headers.get("origin")?.match(/^chrome-extension:\/\/([a-p]{32})$/)?.[1] ?? "";
+}
 
 async function revokePersistedPair(env: Env, code: string) {
   const now = Date.now();

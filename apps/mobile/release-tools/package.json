@@ -1,0 +1,7 @@
+{
+  "name": "qr-mobile-release-tools",
+  "private": true,
+  "devDependencies": {
+    "eas-cli": "27.11.0"
+  }
+}

@@ -9,6 +9,7 @@ export interface BackgroundChrome {
     onStartup: ListenerEvent<[]>;
     onInstalled: ListenerEvent<[]>;
     onMessage: ListenerEvent<[unknown, unknown, (response: unknown) => void], boolean>;
+    onMessageExternal: ListenerEvent<[unknown, { origin?: string; frameId?: number; id?: string }, (response: unknown) => void], boolean>;
   };
   alarms: {
     onAlarm: ListenerEvent<[{ name: string }]>;

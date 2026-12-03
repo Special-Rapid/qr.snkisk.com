@@ -27,9 +27,7 @@ describe("web receiver markup", () => {
     expect(serviceWorker).toContain('addEventListener("push"');
     expect(serviceWorker).toContain('addEventListener("notificationclick"');
     expect(serviceWorker).not.toContain("event.data.text");
-    expect(serviceWorker).toContain('events?event=${encodeURIComponent(eventId)}');
     expect(serviceWorker).toContain('credentials: "same-origin"');
-    expect(serviceWorker).toContain('["http:", "https:"]');
     expect(app).toContain('import { notificationPermissionState } from "/notification-state.js"');
     expect(app).toContain('setNotificationStatusKey(permissionState.statusKey, permissionState.isError)');
     expect(app).toContain('push_unavailable: t("pushUnavailable")');
@@ -79,15 +77,83 @@ describe("web receiver markup", () => {
     }
   });
 
-  it("resolves an authenticated Push event at click time and opens only its HTTP(S) URL", async () => {
+  it("keeps bounded retry state for transient ACKs and drops finished records", async () => {
+    const serviceWorker = await SELF.fetch("https://qr.test/service-worker.js").then((response) => response.text());
+    const handlers = new Map<string, WorkerFixtureHandler>();
+    const entries = new Map<string, Response>();
+    const globals = globalThis as unknown as WorkerFixtureGlobals;
+    const { caches: originalCache, fetch: originalFetch } = globals;
+    let reply = 503;
+    let now = 100_000;
+    let requests = 0;
+    let maxAtWrite = 0;
+    globals.caches = { async open() { return {
+      async put(key: Request, value: Response) {
+        entries.set(key.url, value);
+        maxAtWrite = Math.max(maxAtWrite, entries.size);
+      },
+      async keys() { return [...entries.keys()].map((url) => new Request(url)); },
+      async match(key: Request) { return entries.get(key.url)?.clone(); },
+      async delete(key: Request) { return entries.delete(key.url); }
+    }; } };
+    globals.fetch = async () => { requests += 1; return new Response(null, { status: reply }); };
+    const scope: WorkerFixtureScope = {
+      addEventListener(type, handler) { handlers.set(type, handler); },
+      registration: { async showNotification() {}, sync: { async register() {} } },
+      location: { origin: "https://qr.test" },
+      clients: { async matchAll() { return []; }, async openWindow() {} }
+    };
+    try {
+      new Function("self", "Date", serviceWorker)(scope, { now: () => now });
+      const trigger = async (type: string, expiresAt?: number) => {
+        let done: Promise<unknown> | undefined;
+        handlers.get(type)!({
+          ...(type === "push" ? { data: { json: () => ({ eventId: "event-1", code: "AB2CDE3F", expiresAt }) } } : {}),
+          waitUntil(promise) { done = promise; }
+        });
+        await done;
+      };
+
+      await trigger("push", 110_000);
+      await trigger("push", 120_000);
+      expect(requests).toBe(1);
+      const retained = entries.values().next().value;
+      expect(await retained?.clone().json()).toMatchObject({ attempts: 1, expiresAt: 110_000, nextAttemptAt: 101_000 });
+
+      now += 1_000;
+      reply = 401;
+      await trigger("activate");
+      expect(requests).toBe(2);
+      expect(entries.size).toBe(0);
+
+      const prefix = "https://qr.test/__qr-scan-ack/AB2CDE3F/";
+      for (let i = 0; i < 70; i += 1) {
+        entries.set(prefix + i, new Response(JSON.stringify({
+          code: "AB2CDE3F", eventId: String(i), expiresAt: 102_000, attempts: 0, nextAttemptAt: now
+        })));
+      }
+      reply = 503;
+      await trigger("push");
+      expect(requests).toBe(10);
+      expect(maxAtWrite).toBeLessThanOrEqual(64);
+
+      now = 102_000;
+      await trigger("activate");
+      expect(requests).toBe(11);
+      expect(entries.size).toBe(0);
+    } finally {
+      globals.caches = originalCache;
+      globals.fetch = originalFetch;
+    }
+  });
+
+  it("opens the inbox from a Push notification without using the destination data", async () => {
     const serviceWorker = await SELF.fetch("https://qr.test/service-worker.js").then((response) => response.text());
     const handlers = new Map<string, WorkerFixtureHandler>();
     const opened: string[] = [];
     const previousFetch = globalThis.fetch;
-    (globalThis as unknown as WorkerFixtureGlobals).fetch = async (input: unknown) => {
-      expect(String(input)).toContain("/api/v1/pairs/AB2CDE3F/events?event=event-1");
-      return { ok: true, async json() { return { events: [{ id: "event-1", openUrl: "https://example.com/direct" }] }; } };
-    };
+    let fetched = false;
+    (globalThis as unknown as WorkerFixtureGlobals).fetch = async () => { fetched = true; };
     const scope: WorkerFixtureScope = {
       addEventListener(type, handler) { handlers.set(type, handler); },
       location: { origin: "https://qr.test" },
@@ -97,11 +163,12 @@ describe("web receiver markup", () => {
       (new Function("self", serviceWorker) as WorkerFixtureExecutor)(scope);
       let completed: Promise<unknown> | undefined;
       handlers.get("notificationclick")!({
-        notification: { data: { inbox: "/", code: "AB2CDE3F", eventId: "event-1" }, close() {} },
+        notification: { data: { inbox: "https://outside.example/", code: "AB2CDE3F", eventId: "event-1" }, close() {} },
         waitUntil(promise) { completed = promise; }
       });
       await completed;
-      expect(opened).toEqual(["https://example.com/direct"]);
+      expect(opened).toEqual(["https://qr.test/"]);
+      expect(fetched).toBe(false);
     } finally {
       (globalThis as unknown as WorkerFixtureGlobals).fetch = previousFetch;
     }

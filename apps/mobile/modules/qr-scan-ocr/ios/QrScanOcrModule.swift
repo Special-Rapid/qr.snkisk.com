@@ -6,6 +6,8 @@ import Vision
 private let sharedImageAppGroup = "group.com.snkisk.qrscan"
 private let sharedImageDirectory = "shared-images"
 private let sharedImageMaximumAge: TimeInterval = 5 * 60
+private let imageMaximumBytes = 24 * 1024 * 1024
+private let imageMaximumPixels = 32_000_000
 
 public class QrScanOcrModule: Module {
   public func definition() -> ModuleDefinition {
@@ -13,6 +15,7 @@ public class QrScanOcrModule: Module {
 
     AsyncFunction("recognizeUrlText") { (uri: String) -> [String: Any] in
       guard let url = URL(string: uri), url.isFileURL,
+            canDecodeImage(url),
             let image = UIImage(contentsOfFile: url.path),
             let cgImage = image.cgImage else {
         throw Exception(name: "OCR_IMAGE_UNAVAILABLE", description: "The captured image could not be read on this device.")
@@ -50,6 +53,7 @@ public class QrScanOcrModule: Module {
 
     AsyncFunction("recognizeSharedImage") { (uri: String) -> [String: Any] in
       guard let url = URL(string: uri), url.isFileURL,
+            canDecodeImage(url),
             let image = UIImage(contentsOfFile: url.path),
             let cgImage = image.cgImage else {
         throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "The shared image could not be read on this device.")
@@ -111,6 +115,18 @@ public class QrScanOcrModule: Module {
     }
 
   }
+}
+
+private func canDecodeImage(_ url: URL) -> Bool {
+  guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+        size > 0, size <= imageMaximumBytes,
+        let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
+        let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+        let height = properties[kCGImagePropertyPixelHeight as String] as? Int else {
+    return false
+  }
+  return width > 0 && height > 0 && width <= imageMaximumPixels / height
 }
 
 private func sharedImageURL(for token: String) -> URL? {

@@ -53,6 +53,11 @@ final class ShareViewController: UIViewController {
   }
 
   private func copyIntoSharedContainer(from source: URL) throws -> String {
+    let resources = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+    guard resources.isRegularFile == true, let size = resources.fileSize,
+          size > 0, size <= 24 * 1024 * 1024 else {
+      throw CocoaError(.fileReadTooLarge)
+    }
     guard let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) else {
       throw CocoaError(.fileNoSuchFile)
     }

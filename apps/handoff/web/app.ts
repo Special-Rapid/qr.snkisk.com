@@ -14,6 +14,10 @@ type ReceiverState = {
 };
 type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown };
 type Fields = Record<string, unknown>;
+type ExtensionRuntime = {
+  lastError?: unknown;
+  sendMessage(id: string, message: { type: "connector.claim"; token: string; extensionId: string }, callback: (response: unknown) => void): void;
+};
 
 import { isCanonicalPairCode, pairPath, receiverApiPath, safeEventUrl } from "/request-boundaries.js";
 
@@ -407,12 +411,31 @@ function receiveExtensionBridge(event: MessageEvent<unknown>) {
 
 async function syncConnector() { if (!state.credential) return; const data = await api(pairPath(state.credential.code, "connector-status")) as { connector?: unknown }; state.connector = data.connector as ReceiverState["connector"]; renderConnector(); }
 async function connectExtension() {
-  if (!state.credential || !state.extensionId) return;
+  if (!state.credential || typeof state.extensionId !== "string") return;
+  const extensionId = state.extensionId;
   try {
     state.connectorError = "";
-    const link = await api(pairPath(state.credential.code, "connector-link"), { method: "POST", body: { extensionId: state.extensionId } }) as { token?: unknown };
-    window.postMessage({ source: "qr-scan-web", type: "connector-link", token: link.token, extensionId: state.extensionId }, location.origin);
-    $("#connector-description").textContent = t("connectorConnecting"); window.setTimeout(() => { void syncConnector(); }, 2_000);
+    const link = await api(pairPath(state.credential.code, "connector-link"), {
+      method: "POST", body: { extensionId, delivery: "chrome-runtime" }
+    }) as { token?: unknown; delivery?: unknown };
+    if (typeof link.token !== "string") throw new Error("request_failed");
+    const token = link.token;
+    $("#connector-description").textContent = t("connectorConnecting");
+    if ((link.delivery === "page-bridge" || link.delivery === undefined) && !token.startsWith("runtime.")) {
+      window.postMessage({ source: "qr-scan-web", type: "connector-link", token, extensionId }, location.origin);
+      window.setTimeout(() => { void syncConnector(); }, 2_000);
+      return;
+    }
+    const runtime = (globalThis as typeof globalThis & { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
+    if (link.delivery !== "chrome-runtime" || !runtime?.sendMessage) throw new Error("request_failed");
+    await new Promise<void>((resolve, reject) => {
+      runtime.sendMessage(extensionId, { type: "connector.claim", token, extensionId }, (response) => {
+        const reply = response as { ok?: unknown; error?: unknown } | null | undefined;
+        if (runtime.lastError || reply?.ok !== true) reject(new Error(typeof reply?.error === "string" ? reply.error : "request_failed"));
+        else resolve();
+      });
+    });
+    await syncConnector();
   } catch (error) { state.connectorError = extensionMessage(error instanceof Error ? error.message : "request_failed"); renderConnector(); }
 }
 async function disconnectExtension() { if (!state.credential || !state.connector?.extensionId) return; try { await api(pairPath(state.credential.code, "connector-disconnect"), { method: "POST", body: { extensionId: state.connector.extensionId } }); state.connector = null; renderConnector(); } catch (error) { setPairStatus(messageFor(error), true); } }

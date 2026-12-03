@@ -1,5 +1,8 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
+import worker from '../src/index';
+
+const connectorDisabled = env.CONNECTOR_RUNTIME_V2 === 'disabled';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
@@ -7,11 +10,19 @@ const schema = `
   CREATE TABLE IF NOT EXISTS receiver_connectors (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, token_hash TEXT NOT NULL, extension_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_delivery_channels (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, connector_id TEXT, kind TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS connector_link_tokens (token_hash TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, pairing_id TEXT NOT NULL, extension_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER);
+  CREATE UNIQUE INDEX IF NOT EXISTS active_push_endpoint ON receiver_delivery_channels(endpoint) WHERE revoked_at IS NULL;
+  CREATE UNIQUE INDEX IF NOT EXISTS active_connector ON receiver_connectors(receiver_id, extension_id) WHERE revoked_at IS NULL;
 `;
 
 beforeEach(async () => {
   await env.DB.exec(schema);
   await env.DB.exec('DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers;');
+  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown']) {
+    const limiter = env.PAIR_DO.getByName(key);
+    await runInDurableObject(limiter, async (_room, state) => {
+      await state.storage.delete('attempts');
+    });
+  }
 });
 
 async function api(path: string, init: RequestInit = {}) {
@@ -19,6 +30,175 @@ async function api(path: string, init: RequestInit = {}) {
 }
 
 describe('handoff Worker integration', () => {
+  it('limits the bytes read for a public JSON request', async () => {
+    const response = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'x'.repeat(32 * 1024) }) });
+    expect(response.status).toBe(413);
+  });
+
+  it('does not read the body before required identity inputs are present', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Preflight Web' }) });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+
+    const directEnv = {
+      ...env,
+      ASSETS: {
+        fetch: async () => new Response(null, { status: 404 }),
+        connect: () => { throw new Error('Unexpected asset connection'); }
+      }
+    };
+    for (const [path, status, authorization] of [
+      ['/api/v1/handoffs', 401],
+      ['/api/v1/handoffs', 401, 'Bearer incomplete'],
+      ['/api/v1/handoffs/status', 400],
+      ['/api/v1/mobile/label', 401],
+      ['/api/v1/connector-links/claim', connectorDisabled ? 403 : 401],
+      [`/api/v1/pairs/${code}/connector-link`, connectorDisabled ? 403 : 401],
+      [`/api/v1/pairs/${code}/ack`, 401],
+      [`/api/v1/pairs/${code}/ack?connector=test-connector`, connectorDisabled ? 403 : 401]
+    ] as const) {
+      let reads = 0;
+      const body = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          reads += 1;
+          controller.enqueue(new TextEncoder().encode('{}'));
+          controller.close();
+        }
+      }, { highWaterMark: 0 });
+      const headers = new Headers({ 'content-type': 'application/json' });
+      if (authorization) headers.set('authorization', authorization);
+      const response = await worker.fetch(new Request(`https://qr.test${path}`, {
+        method: 'POST',
+        headers,
+        body
+      }), directEnv);
+      expect(response.status).toBe(status);
+      expect(reads).toBe(0);
+    }
+  });
+
+  it('atomically reserves the last active pairing slot across two rooms', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Existing web' }) });
+    expect(created.status).toBe(200);
+    const existing = await created.json<{ code: string }>();
+    const claimed = await api(`/api/v1/pairs/${existing.code}/claim`, { method: 'POST', body: '{}' });
+    const mobile = await claimed.json<{ token: string; receiverId: string }>();
+    const confirmMobile = (code: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token })
+    });
+    const confirmWeb = (code: string, cookie: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', headers: { cookie }, body: '{}'
+    });
+    await confirmWeb(existing.code, created.headers.get('set-cookie')!);
+    expect((await confirmMobile(existing.code)).status).toBe(200);
+
+    const now = Date.now();
+    await env.DB.batch(Array.from({ length: 18 }, (_, index) => [
+      env.DB.prepare("INSERT INTO receivers (id, token_hash, kind, label, created_at) VALUES (?, ?, 'web', 'Fixture', ?)")
+        .bind(`seeded-web-${index}`, `hash-${index}`, now),
+      env.DB.prepare("INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at) VALUES (?, ?, ?, ?)")
+        .bind(`seeded-pair-${index}`, `seeded-web-${index}`, mobile.receiverId, now)
+    ]).flat());
+
+    const pending: Array<{ code: string; receiverId: string }> = [];
+    for (let index = 0; index < 2; index += 1) {
+      const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+      expect(created.status).toBe(200);
+      const entry = await created.json<{ code: string; receiverId: string }>();
+      pending.push(entry);
+      const claimed = await api(`/api/v1/pairs/${entry.code}/claim`, {
+        method: 'POST', body: JSON.stringify({ mobileReceiverId: mobile.receiverId, mobileToken: mobile.token })
+      });
+      expect(claimed.status).toBe(200);
+      expect((await confirmWeb(entry.code, created.headers.get('set-cookie')!)).status).toBe(200);
+    }
+    const outcomes = await Promise.all(pending.map(({ code }) => confirmMobile(code)));
+    expect(outcomes.map(({ status }) => status).sort()).toEqual([200, 409]);
+    const rejected = pending[outcomes.findIndex(({ status }) => status === 409)];
+    expect(await env.DB.prepare('SELECT id FROM receivers WHERE id = ?').bind(rejected.receiverId).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE mobile_receiver_id = ? AND revoked_at IS NULL')
+      .bind(mobile.receiverId).first('count')).toBe(20);
+
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO receivers (id, token_hash, kind, label, created_at) VALUES ('legacy-web', 'legacy-hash', 'web', 'Legacy', ?)").bind(now),
+      env.DB.prepare("INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at) VALUES ('legacy-pair', 'legacy-web', ?, ?)").bind(mobile.receiverId, now)
+    ]);
+    const authorization = `Bearer ${mobile.token}`;
+    const tooMany = await api('/api/v1/handoffs', {
+      method: 'POST', headers: { authorization }, body: JSON.stringify({ data: 'ordinary fixture' })
+    });
+    expect(tooMany.status).toBe(409);
+    await expect(tooMany.json()).resolves.toEqual({ error: 'pair_limit_exceeded' });
+    const devices = await api('/api/v1/mobile/devices', { headers: { authorization } });
+    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 21 });
+
+    const room = env.PAIR_DO.getByName(`pair:${rejected.code}`);
+    const waiting = await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<{ pairRetryAt: number; pairRetryCount: number; expiresAt: number }>('pair-session');
+      expect(await state.storage.getAlarm()).toBe(session?.expiresAt);
+      return session;
+    });
+    expect(waiting?.pairRetryAt).toBeGreaterThan(Date.now());
+
+    // Simulate two existing paired devices freeing their slots while the confirmation is waiting.
+    await env.DB.prepare("UPDATE pairings SET revoked_at = ? WHERE id IN ('legacy-pair', 'seeded-pair-0')").bind(now).run();
+    const retry = await confirmMobile(rejected.code);
+    expect(retry.status).toBe(409);
+    await expect(retry.json()).resolves.toEqual({ error: 'pair_limit_or_unavailable' });
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(rejected.code).first()).toBeNull();
+
+    await runInDurableObject(room, async (_room, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      expect(session).toMatchObject({ pairRetryAt: waiting?.pairRetryAt, pairRetryCount: waiting?.pairRetryCount });
+      await state.storage.put('pair-session', { ...session, pairRetryAt: 0 });
+    });
+    const resumed = await confirmMobile(rejected.code);
+    await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
+  });
+
+  it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const cookie = created.headers.get('set-cookie')!;
+    const claimed = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{}' });
+    const { token } = await claimed.json<{ token: string }>();
+    const pending = await api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: '{}', headers: { cookie }
+    });
+    expect(pending.status).toBe(200);
+    const paired = await api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token })
+    });
+    await expect(paired.json()).resolves.toMatchObject({ status: 'paired' });
+
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      if (!session) throw new Error('fixture pairing is missing');
+      await state.storage.put('pair-session', { ...session, status: 'pending', persistingPair: true, expiresAt: 0 });
+      await instance.alarm();
+    });
+    const status = await api(`/api/v1/pairs/${code}/status`, { headers: { cookie } });
+    await expect(status.json()).resolves.toMatchObject({ status: 'paired' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE id = ?').bind(code).first('count')).toBe(1);
+
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      if (!session) throw new Error('fixture pairing is missing');
+      await state.storage.put('pair-session', {
+        ...session, status: 'pending', persistingPair: true, expiresAt: 0, pairRetryCount: 5, pairRetryAt: 0
+      });
+      await state.storage.setAlarm(Date.now() + 5000);
+      await instance.alarm();
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('pair-session')).toMatchObject({ status: 'pending', pairRetryCount: 5 });
+    });
+    const resumed = await api(`/api/v1/pairs/${code}/confirm`, { method: 'POST', body: '{}', headers: { cookie } });
+    await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE id = ?').bind(code).first('count')).toBe(1);
+  });
+
   it('requires both devices to confirm before a mobile payload reaches the web inbox', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Test Web' }), headers: { 'content-type': 'application/json' } });
     expect(created.status).toBe(200);
@@ -40,6 +220,19 @@ describe('handoff Worker integration', () => {
     await expect(renamed.json()).resolves.toEqual({ label: 'Kenta の Android' });
     const namedWebStatus = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: webCookie! } });
     await expect(namedWebStatus.json()).resolves.toMatchObject({ peerLabel: 'Kenta の Android' });
+
+    const connectorStatus = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
+    expect(connectorStatus.status).toBe(200);
+    await expect(connectorStatus.json()).resolves.toEqual({ connector: null });
+    if (connectorDisabled) {
+      const extensionId = env.APPROVED_CHROME_EXTENSION_ID;
+      const link = await api(`/api/v1/pairs/${web.code}/connector-link`, {
+        method: 'POST', headers: { cookie: webCookie! },
+        body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }),
+      });
+      expect(link.status).toBe(403);
+      await expect(link.json()).resolves.toEqual({ error: 'connector_unavailable' });
+    }
 
     const socketResponse = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
     expect(socketResponse.status).toBe(101);
@@ -69,6 +262,30 @@ describe('handoff Worker integration', () => {
     await expect(acknowledged.json()).resolves.toMatchObject({ status: 'acknowledged', eventId: handoff.handoffs[0].eventId });
     const afterAck = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(afterAck.json()).resolves.toMatchObject({ total: 1, acknowledged: 1, pending: 0 });
+
+    const subscribe = (endpoint: string) => api(`/api/v1/pairs/${web.code}/push-subscriptions`, {
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: webCookie! },
+      body: JSON.stringify({ subscription: { endpoint, keys: { p256dh: 'key', auth: 'auth' } } }),
+    });
+    expect((await subscribe('https://push.example.test/subscription')).status).toBe(400);
+    for (let index = 0; index < 4; index += 1) {
+      expect((await subscribe(`https://fcm.googleapis.com/fcm/send/fixture-${index}`)).status).toBe(201);
+    }
+    expect((await subscribe('https://fcm.googleapis.com/fcm/send/fixture-4')).status).toBe(409);
+    expect((await subscribe('https://fcm.googleapis.com/fcm/send/fixture-0')).status).toBe(201);
+
+    const pair = env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${web.code}`));
+    await runInDurableObject(pair, async (_room, state) => {
+      const now = Date.now();
+      await state.storage.put('handoff-events', Array.from({ length: 64 }, (_, index) => ({
+        id: `fixture-${index}`, createdAt: now, expiresAt: now + 60_000, data: 'hello',
+      })));
+    });
+    const fullQueue = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'hello' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
+    expect(fullQueue.status).toBe(503);
+    const fullInbox = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: webCookie! } });
+    const { events: queued } = await fullInbox.json<{ events: Array<{ id: string }> }>();
+    expect(queued.map(({ id }) => id)).toEqual(Array.from({ length: 64 }, (_, index) => `fixture-${index}`));
 
     const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}' , headers: { 'content-type': 'application/json', cookie: webCookie! } });
     expect(await revoked.json()).toEqual({ status: 'revoked' });
@@ -186,7 +403,7 @@ describe('handoff Worker integration', () => {
     expect(claimed.status).toBe(410);
   });
 
-  it('links a Chrome connector to an existing web receiver without a second mobile pairing', async () => {
+  it.skipIf(connectorDisabled)('links a Chrome connector to an existing web receiver without a second mobile pairing', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Web' }), headers: { 'content-type': 'application/json' } });
     const web = await created.json<{ code: string }>();
     const webCookie = created.headers.get('set-cookie');
@@ -196,9 +413,40 @@ describe('handoff Worker integration', () => {
     await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
-    const linked = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
-    const { token } = await linked.json<{ token: string }>();
-    const connectorClaim = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token, extensionId, subscription: { endpoint: 'https://push.example.test/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
+    const direct = env.CONNECTOR_RUNTIME_V2 === 'true';
+    const createLink = (selectedId: string, delivery?: string) => api(`/api/v1/pairs/${web.code}/connector-link`, {
+      method: 'POST',
+      body: JSON.stringify({ extensionId: selectedId, delivery }),
+      headers: { 'content-type': 'application/json', cookie: webCookie! },
+    });
+    if (direct) {
+      expect((await createLink(extensionId)).status).toBe(400);
+      const wrongExtension = await createLink('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'chrome-runtime');
+      expect(wrongExtension.status, await wrongExtension.text()).toBe(403);
+      const beforeSwitch = await worker.fetch(new Request(`https://qr.test/api/v1/pairs/${web.code}/connector-link`, {
+        method: 'POST',
+        body: JSON.stringify({ extensionId }),
+        headers: { 'content-type': 'application/json', cookie: webCookie! },
+      }), { ...env, CONNECTOR_RUNTIME_V2: 'false' } as Parameters<typeof worker.fetch>[1]);
+      expect(beforeSwitch.status).toBe(200);
+      const { token: previousToken } = await beforeSwitch.json<{ token: string }>();
+      const previousLink = await api('/api/v1/connector-links/claim', {
+        method: 'POST',
+        body: JSON.stringify({
+          token: previousToken,
+          extensionId,
+          subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/test', keys: { p256dh: 'key', auth: 'auth' } },
+        }),
+        headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` },
+      });
+      expect(previousLink.status).toBe(410);
+    }
+    const linked = await createLink(extensionId, direct ? 'chrome-runtime' : undefined);
+    expect(linked.status).toBe(200);
+    const { token, delivery } = await linked.json<{ token: string; delivery: string }>();
+    expect(delivery).toBe(direct ? 'chrome-runtime' : 'page-bridge');
+    expect(token.startsWith('runtime.')).toBe(direct);
+    const connectorClaim = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(connectorClaim.status).toBe(201);
     const connector = await connectorClaim.json<{ connector: { id: string; token: string; code: string } }>();
     expect(connector.connector.code).toBe(web.code);
@@ -227,16 +475,25 @@ describe('handoff Worker integration', () => {
     const connectorReceipt = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(connectorReceipt.json()).resolves.toMatchObject({ total: 1, acknowledged: 1 });
 
+    const oldLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const pending = await oldLink.json<{ token: string }>();
     const disconnected = await api(`/api/v1/pairs/${web.code}/connector-disconnect`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
     expect(disconnected.status).toBe(200);
+    const rejectedAfterDisconnect = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: pending.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
+    expect(rejectedAfterDisconnect.status).toBe(410);
     const afterDisconnect = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
     await expect(afterDisconnect.json()).resolves.toEqual({ connector: null });
 
-    const linkBeforeRevoke = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const freshLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const next = await freshLink.json<{ token: string }>();
+    const reconnect = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: next.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
+    expect(reconnect.status).toBe(201);
+
+    const linkBeforeRevoke = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
     const revocable = await linkBeforeRevoke.json<{ token: string }>();
     const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', cookie: webCookie! } });
     expect(revoked.status).toBe(200);
-    const rejectedAfterRevoke = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: revocable.token, extensionId, subscription: { endpoint: 'https://push.example.test/revoked', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
+    const rejectedAfterRevoke = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: revocable.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/revoked', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(rejectedAfterRevoke.status).toBe(410);
     const oldExtensionPairing = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ receiver: 'extension' }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(oldExtensionPairing.status).toBe(410);
