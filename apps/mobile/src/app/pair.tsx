@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { claimPair, confirmPair, getMobileDevices, getPairStatus, loadMobileIdentity, mobileDeviceLabel, refreshMobileIdentityLabel, revokePair, savePairedMobileIdentity, type MobileIdentity, type PairedPcDevice, type PairCredential } from '../lib/handoff';
 import { usePreferences } from '../lib/preferences';
+import { isExpiredPairLookup } from '../lib/pair-status';
 import { getStrings, handoffErrorMessage } from '../lib/strings';
 import { createPairStyles, getPalette } from '../lib/theme';
 
@@ -101,7 +102,12 @@ export default function PairScreen() {
         setPair({ ...pair, status: 'paired' });
       }
     } catch (error) {
-      setMessage(handoffErrorMessage(t, error));
+      if (pair.status !== 'paired' && isExpiredPairLookup(error, pair.expiresAt)) {
+        setPair((current) => current === pair ? null : current);
+        setMessage(t.pairCodeExpired);
+      } else {
+        setMessage(handoffErrorMessage(t, error));
+      }
     } finally { setBusy(false); }
   };
 

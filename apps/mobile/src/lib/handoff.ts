@@ -1,12 +1,13 @@
 import * as SecureStore from 'expo-secure-store';
 import * as Device from 'expo-device';
-import { isExpiredPairLookup } from './pair-status';
+import { assertPairAttempt, isExpiredPairLookup } from './pair-status';
 
 const MOBILE_IDENTITY_KEY = 'qr-scan-handoff-credential';
 const HANDOFF_ORIGIN = process.env.EXPO_PUBLIC_HANDOFF_ORIGIN ?? 'https://qr.snkisk.com';
 
 export type PairCredential = {
   code: string;
+  attemptId?: string;
   receiverId: string;
   token: string;
   role: 'mobile';
@@ -48,15 +49,23 @@ export async function claimPair(code: string, label: string, identity?: MobileId
 export async function confirmPair(credential: PairCredential) {
   const response = await request(`/api/v1/pairs/${encodeURIComponent(credential.code)}/confirm`, {
     method: 'POST',
-    body: { role: 'mobile', token: credential.token },
+    body: { role: 'mobile', token: credential.token, attemptId: credential.attemptId },
   });
+  assertPairAttempt(credential.attemptId, response.attemptId);
   if (response.status === 'paired') await savePairedMobileIdentity(credential);
   return response as { status: PairCredential['status']; phrase: string; peerConfirmed: boolean };
 }
 
 export async function getPairStatus(credential: PairCredential) {
   const response = await request(`/api/v1/pairs/${encodeURIComponent(credential.code)}/status`, {
-    headers: { Authorization: `Bearer ${credential.token}`, 'X-QR-Role': 'mobile' },
+    headers: {
+      Authorization: `Bearer ${credential.token}`,
+      'X-QR-Role': 'mobile',
+      ...(credential.attemptId === undefined ? {} : { 'X-QR-Pair-Attempt': credential.attemptId }),
+    },
+  }).then((reply) => {
+    assertPairAttempt(credential.attemptId, reply.attemptId);
+    return reply;
   }).catch((error: unknown) => {
     const isPending = credential.status === undefined || credential.status === 'pending';
     if (!isPending || !isExpiredPairLookup(error, credential.expiresAt)) throw error;
