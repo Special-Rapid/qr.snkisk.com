@@ -120,6 +120,15 @@ public class QrScanOcrModule: Module {
       return result
     }
 
+    AsyncFunction("listPendingSharedImages") { () -> [[String: Any]] in
+      guard let storage = self.sharedImages else {
+        throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "Shared image storage is unavailable.")
+      }
+      return try storage.pendingImages().map {
+        ["token": $0.token, "sharedAt": $0.sharedAt.timeIntervalSince1970 * 1_000]
+      }
+    }
+
     AsyncFunction("consumeSharedImage") { (token: String) -> String in
       guard let storage = self.sharedImages, let url = try? storage.openForPreview(token) else {
         throw Exception(name: "SHARED_IMAGE_EXPIRED", description: "The shared image is unavailable or has expired.")

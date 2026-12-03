@@ -99,6 +99,7 @@ export type StringKey =
   | 'receiptConfirmed'
   | 'receiptExpired'
   | 'receiptWaiting'
+  | 'imageScanShared' | 'imageScanSharedItem'
   | 'sendFailed' | 'handoffNetworkError' | 'handoffExpiredError' | 'handoffClaimedError' | 'handoffUnauthorizedError' | 'handoffNotPairedError' | 'handoffDeliveryError' | 'handoffGenericError' | 'settingsTitle' | 'settingsBody' | 'settingsOpen' | 'pcLinkEyebrow' | 'pcDevicesKicker' | 'settingsEyebrow' | 'settingsAppearanceBody' | 'settingsLanguageBody' | 'sharedImageProcessing' | 'sharedImageNoResult' | 'sharedImageUnavailable' | 'sharedImageFailedTitle' | 'sharedImageUseCamera' | 'sharedImageHeading' | 'sharedImageBody' | 'sharedImageSelect' | 'imageScanEyebrow' | 'imageScanTitle' | 'imageScanBody' | 'imageScanChoose' | 'imageScanChoosing' | 'imageScanUnavailable' | 'imageScanBack' | 'screenCaptureCancelled' | 'screenCaptureUnavailable';
 
 const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
@@ -228,6 +229,8 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     imageScanEyebrow: '画像読取',
     imageScanTitle: '画像を選んで読み取る',
     imageScanBody: '写真やスクリーンショットから、QRコード・バーコード・URL文字列をこの端末だけで読み取ります。',
+    imageScanShared: '共有した画像',
+    imageScanSharedItem: '画像{{number}} · {{time}}に共有',
     imageScanChoose: '画像を選ぶ',
     imageScanChoosing: '画像を選択中…',
     imageScanUnavailable: '画像を選べませんでした。もう一度試してください。',
@@ -361,6 +364,8 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     imageScanEyebrow: 'Image scan',
     imageScanTitle: 'Choose an image to scan',
     imageScanBody: 'Read QR codes, barcodes, and URL text from a photo or screenshot entirely on this device.',
+    imageScanShared: 'Shared images',
+    imageScanSharedItem: 'Image {{number}} · Shared at {{time}}',
     imageScanChoose: 'Choose image',
     imageScanChoosing: 'Choosing image…',
     imageScanUnavailable: 'Could not choose the image. Try again.',

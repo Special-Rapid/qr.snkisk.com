@@ -2,10 +2,14 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 import type { OcrRecognition, SharedImageRecognition } from './QrScanOcr.types';
 import { createControlScanRouter } from './control-scan-router';
 
+export type PendingSharedImage = { token: string; sharedAt: number };
+export type LocalImageSelection = { kind: 'shared'; token: string } | { kind: 'photo'; uri: string };
+
 declare class QrScanOcrModule extends NativeModule<{ onControlScanRequested: () => void }> {
   recognizeUrlText(uri: string): Promise<OcrRecognition>;
   recognizeSharedImage(uri: string): Promise<SharedImageRecognition>;
   consumeSharedImage(token: string): Promise<string>;
+  listPendingSharedImages?(): Promise<PendingSharedImage[]>;
   deleteSharedImage(token: string): Promise<boolean>;
   takeControlScanRequest?(): Promise<number | null>;
 }
@@ -18,6 +22,23 @@ export const routeControlScanRequest = createControlScanRouter(
 export function subscribeToControlScanRequests(listener: () => void) {
   if (!nativeModule?.takeControlScanRequest) return undefined;
   return nativeModule.addListener('onControlScanRequested', listener);
+}
+
+let localImageSelection: LocalImageSelection | null = null;
+
+export async function listPendingSharedImages() {
+  if (!nativeModule?.listPendingSharedImages) return [];
+  return nativeModule.listPendingSharedImages();
+}
+
+export function selectImageForScan(selection: LocalImageSelection) {
+  localImageSelection = selection;
+}
+
+export function takeImageForScan() {
+  const selection = localImageSelection;
+  localImageSelection = null;
+  return selection;
 }
 
 export function isOcrAvailable() {
