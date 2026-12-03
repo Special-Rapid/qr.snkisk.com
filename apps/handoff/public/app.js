@@ -110,62 +110,107 @@ async function startPairing() {
     closeConnection();
     try {
         const pair = await api("/api/v1/pairs", { method: "POST", body: { label: browserLabel() } });
-        if (!isCanonicalPairCode(pair.code))
+        if (!isCanonicalPairCode(pair.code) || typeof pair.receiverId !== "string")
             throw new Error(t("unauthorized"));
         state.credential = { ...pair, role: "web" };
         sessionStorage.setItem(key, JSON.stringify(state.credential));
         renderPairing();
-        await refreshPairing();
     }
     catch (error) {
-        renderUnpaired(messageFor(error), true);
+        renderUnpaired(messageFor(error), true, true);
     }
     finally {
         state.pairing = false;
         renderPairingPending();
     }
+    await refreshPairing();
 }
 async function resumePairing() { renderPairing(); await refreshPairing(); }
 async function refreshPairing() {
-    if (!state.credential)
+    const pending = state.credential;
+    if (!pending || state.pairing)
         return;
+    if (typeof pending.receiverId !== "string")
+        return renderUnpaired(t("unauthorized"), true, true);
+    if (state.poll !== null)
+        window.clearTimeout(state.poll);
+    state.poll = null;
     try {
-        const detail = await api(pairPath(state.credential.code, "status"), { headers: authHeaders() });
-        const credential = { ...state.credential, ...detail };
-        if (!isCanonicalPairCode(credential.code))
-            return renderUnpaired(t("unauthorized"), true);
+        const detail = await api(pairPath(pending.code, "status"), { headers: pairingHeaders(pending.receiverId) });
+        if (state.credential !== pending || state.pairing)
+            return;
+        if (detail.code !== pending.code || (detail.attemptId ?? detail.receiverId) !== pending.receiverId) {
+            if (pending.status !== "paired")
+                return renderUnpaired(t("pairExpired"), true, true);
+            return setPairStatus(t("unauthorized"), true);
+        }
+        const credential = {
+            ...pending, status: detail.status, phrase: detail.phrase, expiresAt: detail.expiresAt,
+            peerLabel: detail.peerLabel, selfConfirmed: detail.selfConfirmed,
+        };
         state.credential = credential;
         if (detail.status === "paired") {
             localStorage.setItem(key, JSON.stringify(state.credential));
             sessionStorage.removeItem(key);
             renderInbox();
             await Promise.all([loadEvents(), syncConnector(), refreshWebPushStatus()]);
-            openSocket();
+            if (state.credential === credential && !state.pairing)
+                openSocket();
             return;
         }
         if (detail.status === "expired")
-            return renderUnpaired(t("pairExpired"), true);
+            return renderUnpaired(t("pairExpired"), true, pending.status !== "paired");
         if (detail.status === "revoked")
-            return renderUnpaired(t("pairRevoked"), true);
+            return renderUnpaired(t("pairRevoked"), true, pending.status !== "paired");
         renderPairing();
-        state.poll = window.setTimeout(refreshPairing, 1800);
+        schedulePairRefresh();
     }
     catch (error) {
-        setPairStatus(messageFor(error), true);
+        handlePairAttemptError(pending, error);
     }
 }
 async function confirmPair(role) {
-    if (!state.credential)
+    const pending = state.credential;
+    if (!pending || state.pairing || typeof pending.receiverId !== "string")
         return;
     try {
-        const response = await api(pairPath(state.credential.code, "confirm"), { method: "POST", body: { role, token: state.credential.token } });
+        const response = await api(pairPath(pending.code, "confirm"), {
+            method: "POST", body: { role, token: pending.token, attemptId: pending.receiverId },
+        });
+        if (state.credential !== pending || state.pairing)
+            return;
+        if (response.attemptId !== undefined && response.attemptId !== pending.receiverId) {
+            return renderUnpaired(t("pairExpired"), true, true);
+        }
         setPairStatus(response.status === "paired" ? t("pairComplete") : t("pairWaiting"));
         $("#confirm-web").disabled = true;
         await refreshPairing();
     }
     catch (error) {
-        setPairStatus(messageFor(error), true);
+        handlePairAttemptError(pending, error);
     }
+}
+function handlePairAttemptError(pending, error) {
+    if (state.credential !== pending || state.pairing)
+        return;
+    const reply = error;
+    const expired = (reply?.status === 410 && reply.code === "expired")
+        || (reply?.status === 409 && reply.code === "pair_attempt_changed")
+        || (reply?.status === 404 && reply.code === "not_found"
+            && typeof pending.expiresAt === "number" && pending.expiresAt <= Date.now());
+    if (pending.status !== "paired" && expired)
+        return renderUnpaired(t("pairExpired"), true, true);
+    setPairStatus(messageFor(error), true);
+    if (pending.status === "paired")
+        return;
+    if (reply?.status === 401)
+        $("#restart-pairing").hidden = false;
+    else
+        schedulePairRefresh();
+}
+function schedulePairRefresh() {
+    if (state.poll === null)
+        state.poll = window.setTimeout(refreshPairing, 1800);
 }
 async function loadEvents() {
     if (!state.credential)
@@ -200,15 +245,20 @@ function openSocket() {
 }
 function closeConnection() { if (state.poll)
     window.clearTimeout(state.poll); state.poll = null; state.socket?.close(); state.socket = null; }
-function renderUnpaired(message = "", isError = false) {
+function renderUnpaired(message = "", isError = false, retainSavedLink = false) {
     closeConnection();
+    const focusSetup = $("#pairing-panel").contains(document.activeElement);
+    const previous = state.credential;
     state.credential = null;
     state.connector = null;
     for (const pending of state.pendingAcks.values())
         window.clearTimeout(pending.timer);
     state.pendingAcks.clear();
-    sessionStorage.removeItem(key);
-    localStorage.removeItem(key);
+    if (previous) {
+        removeSavedAttempt(sessionStorage, previous);
+        if (!retainSavedLink)
+            removeSavedAttempt(localStorage, previous);
+    }
     state.notification = { enabled: false, statusKey: "", status: "", isError: false, supported: true };
     $("#unpaired-panel").hidden = false;
     $("#pairing-panel").hidden = true;
@@ -218,6 +268,13 @@ function renderUnpaired(message = "", isError = false) {
     $("#inbox-description").classList.toggle("is-error", isError);
     renderDeviceSummary();
     renderNotificationControls();
+    if (focusSetup)
+        $("#start-pairing").focus();
+}
+function removeSavedAttempt(storage, attempt) {
+    const saved = readSavedCredential(storage);
+    if (saved?.code === attempt.code && saved?.receiverId === attempt.receiverId)
+        storage.removeItem(key);
 }
 function renderPairing() {
     if (!state.credential)
@@ -527,19 +584,18 @@ function renderNotificationControls() {
 function setNotificationStatusKey(statusKey, isError = false) { state.notification.statusKey = statusKey; state.notification.status = ""; state.notification.isError = isError; renderNotificationControls(); }
 function setNotificationStatus(message, isError = false) { state.notification.statusKey = ""; state.notification.status = message; state.notification.isError = isError; renderNotificationControls(); }
 function authHeaders() { return { "X-QR-Role": "web" }; }
-function loadCredential() {
+function pairingHeaders(attemptId) { return { ...authHeaders(), "X-QR-Pair-Attempt": attemptId }; }
+function readSavedCredential(storage) {
     try {
-        const credential = JSON.parse(localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? "null");
-        if (!credential || typeof credential !== "object" || !isCanonicalPairCode(credential.code))
-            throw new Error("Invalid stored credential");
-        return credential;
+        const credential = JSON.parse(storage.getItem(key) ?? "null");
+        return isCanonicalPairCode(credential?.code)
+            && typeof credential.receiverId === "string" && credential.receiverId.length > 0 ? credential : null;
     }
     catch {
-        localStorage.removeItem(key);
-        sessionStorage.removeItem(key);
         return null;
     }
 }
+function loadCredential() { return readSavedCredential(localStorage) ?? readSavedCredential(sessionStorage); }
 function defaultLocale() { const locale = navigator.language.toLowerCase(); return locale === "en" || locale.startsWith("en-") ? "en" : "ja"; }
 function loadPreferences() { try {
     const value = JSON.parse(localStorage.getItem(preferencesKey) ?? "{}");
@@ -552,8 +608,15 @@ function browserLabel() { return navigator.userAgent.includes("Mac") ? (state.pr
 function formatPairCode(code) { return typeof code === "string" && code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code; }
 function remainingTime(expiresAt) { const seconds = Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1000)); return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
 function base64UrlToUint8Array(value) { const padded = value + "=".repeat((4 - value.length % 4) % 4); const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from(binary, (character) => character.charCodeAt(0)); }
-async function api(path, options = {}) { const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined }); const data = await response.json().catch(() => ({})); if (!response.ok)
-    throw new Error(apiMessage(data.error)); return data; }
+async function api(path, options = {}) {
+    const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+        const code = data?.error;
+        throw Object.assign(new Error(apiMessage(code)), { status: response.status, code });
+    }
+    return data;
+}
 function apiMessage(code) { return ({ rate_limited: t("rateLimited"), expired: t("expired"), unauthorized: t("unauthorized"), already_claimed: t("alreadyClaimed"), push_unavailable: t("pushUnavailable"), invalid_subscription: t("invalidSubscription"), link_expired: t("linkExpired") })[code] ?? t("genericError"); }
 function extensionMessage(code) { return ({ link_expired: t("linkExpired"), push_unavailable: t("notificationUnsupported"), request_failed: t("connectorFailure") })[code] ?? t("connectorFailure"); }
 function messageFor(error) { return error instanceof Error ? error.message : t("genericError"); }
