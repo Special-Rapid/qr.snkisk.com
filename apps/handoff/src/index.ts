@@ -66,6 +66,7 @@ const MAX_ACTIVE_PAIRINGS = 20;
 const RATE_WINDOW_MS = 60_000;
 const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
+const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
 const MAX_RETAINED_HANDOFFS = 256;
 const MAX_HANDOFF_QUEUE_BYTES = 1024 * 1024;
 const MAX_WEB_PUSH_CHANNELS = 4;
@@ -119,10 +120,14 @@ export class PairingRoom extends DurableObject<Env> {
         else await transaction.delete(this.attemptsKey);
         return { session: null, expired: false };
       }
-      const session = await transaction.get<PairSession>(this.sessionKey) ?? null;
+      let session = await transaction.get<PairSession>(this.sessionKey) ?? null;
       const expired = session?.status === "pending" && !session.persistingPair && session.expiresAt <= now;
-      if (expired) {
-        session.status = "expired";
+      if (expired && session) session.status = "expired";
+      if (session?.status === "expired" && !session.mobile && !session.persistingPair
+        && session.expiresAt + EXPIRED_PAIR_RETENTION_MS <= now) {
+        await transaction.delete(this.sessionKey);
+        session = null;
+      } else if (expired && session) {
         await transaction.put(this.sessionKey, session);
       }
       const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
@@ -589,7 +594,10 @@ export class PairingRoom extends DurableObject<Env> {
   private async getSession() { return (await this.ctx.storage.get<PairSession>(this.sessionKey)) ?? null; }
   private async getEvents() { return (await this.ctx.storage.get<HandoffEvent[]>(this.eventsKey)) ?? []; }
   private nextAlarm(session: PairSession | null, events: HandoffEvent[]): number | null {
-    const deadlines = [session?.status === "pending" ? session.expiresAt : undefined, ...events.map((event) => event.expiresAt)]
+    const sessionDeadline = session?.status === "expired" && !session.mobile && !session.persistingPair
+      ? session.expiresAt + EXPIRED_PAIR_RETENTION_MS
+      : session?.status === "pending" ? session.expiresAt : undefined;
+    const deadlines = [sessionDeadline, ...events.map((event) => event.expiresAt)]
       .filter((value): value is number => typeof value === "number");
     return deadlines.length ? Math.min(...deadlines) : null;
   }

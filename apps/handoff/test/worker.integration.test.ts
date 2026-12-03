@@ -31,6 +31,77 @@ async function api(path: string, init: RequestInit = {}) {
 }
 
 describe('handoff Worker integration', () => {
+  it('keeps expired status briefly and clears an abandoned session after its retention window', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const cookie = created.headers.get('set-cookie')!;
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    const retention = 24 * 60 * 60 * 1000;
+
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      expect(session).toMatchObject({ status: 'pending' });
+      const expiresAt = Date.now() - 1;
+      await state.storage.put('pair-session', { ...session, expiresAt });
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toMatchObject({ status: 'expired' });
+      expect(await state.storage.getAlarm()).toBe(expiresAt + retention);
+    });
+
+    const status = await api(`/api/v1/pairs/${code}/status`, { headers: { cookie } });
+    await expect(status.json()).resolves.toMatchObject({ status: 'expired' });
+
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      await state.storage.put('pair-session', { ...session, expiresAt: Date.now() - retention - 1 });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toBeUndefined();
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(code).first()).toBeNull();
+    expect((await api(`/api/v1/pairs/${code}/status`, { headers: { cookie } })).status).toBe(404);
+
+    const replacement = await room.fetch('https://pair.internal/create', {
+      method: 'POST', body: JSON.stringify({ code, label: 'Replacement' })
+    });
+    expect(replacement.status).toBe(200);
+    await runInDurableObject(room, async (instance, state) => {
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toMatchObject({
+        status: 'pending',
+        web: { label: 'Replacement' },
+      });
+    });
+  });
+
+  it('retains expired status for a pairing already claimed by a phone', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const cookie = created.headers.get('set-cookie')!;
+    const claimed = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{}' });
+    expect(claimed.status).toBe(200);
+
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    await runInDurableObject(room, async (instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      const expiresAt = Date.now() - 25 * 60 * 60 * 1000;
+      await state.storage.put('pair-session', { ...session, expiresAt });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toMatchObject({
+        status: 'expired', mobile: { confirmed: false },
+      });
+      expect(await state.storage.getAlarm()).toBeNull();
+    });
+    const status = await api(`/api/v1/pairs/${code}/status`, { headers: { cookie } });
+    await expect(status.json()).resolves.toMatchObject({ status: 'expired' });
+  });
+
   it('expires stored rate-limit attempts without removing an active window', async () => {
     const limiter = env.PAIR_DO.getByName('rate:fixture-idle-window');
     const now = Date.now();
@@ -429,7 +500,7 @@ describe('handoff Worker integration', () => {
     await runInDurableObject(stub, async (instance, objectState) => {
       const session = await objectState.storage.get<{ expiresAt: number }>('pair-session');
       if (!session) throw new Error('pair session is missing');
-      session.expiresAt = 0;
+      session.expiresAt = Date.now() - 1;
       await objectState.storage.put('pair-session', session);
       await instance.alarm();
     });
