@@ -513,8 +513,9 @@ describe('handoff Worker integration', () => {
       .toEqual({ revoked_at: requestedAt });
     expect(await runDurableObjectAlarm(room)).toBe(false);
 
-    const legacyRevoke = (generation: string) => worker.fetch(new Request(
-      `https://qr.test/api/v1/pairs/${web.code}/revoke`, { method: 'POST', headers: { cookie }, body: '{}' }
+    const legacy = (generation: string, action: 'status' | 'revoke') => worker.fetch(new Request(
+      `https://qr.test/api/v1/pairs/${web.code}/${action}`, action === 'status'
+        ? { headers: { cookie } } : { method: 'POST', headers: { cookie }, body: '{}' }
     ), {
       ...env,
       PAIR_DO: {
@@ -529,12 +530,18 @@ describe('handoff Worker integration', () => {
         }),
       },
     } as unknown as Parameters<typeof worker.fetch>[1]);
-    const unconfirmed = await legacyRevoke('different-generation');
+    const unconfirmed = await legacy('different-generation', 'revoke');
     expect(unconfirmed.status).toBe(503);
     expect(unconfirmed.headers.get('set-cookie')).toBeNull();
-    const confirmed = await legacyRevoke(web.receiverId);
+    const unconfirmedStatus = await legacy('different-generation', 'status');
+    expect(unconfirmedStatus.status).toBe(503);
+    await expect(unconfirmedStatus.json()).resolves.toEqual({ error: 'pairing_retry_pending' });
+    const confirmed = await legacy(web.receiverId, 'revoke');
     expect(confirmed.status).toBe(200);
     expect(confirmed.headers.get('set-cookie')).toContain('Max-Age=0');
+    const confirmedStatus = await legacy(web.receiverId, 'status');
+    expect(confirmedStatus.status).toBe(200);
+    await expect(confirmedStatus.json()).resolves.toMatchObject({ status: 'revoked', attemptId: web.receiverId });
     expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id = ?').bind(web.code).first())
       .toEqual({ revoked_at: requestedAt });
   });

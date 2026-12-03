@@ -802,6 +802,20 @@ export default {
       const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody });
       const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
       const response = await room.fetch(forwarded);
+      if (action === "status" && response.ok) {
+        const status = await response.clone().json<{ status: string; attemptId?: string }>();
+        if (status.status === "revoked") {
+          // A previously deployed room can report its local transition before D1 persisted it.
+          try {
+            const persisted = status.attemptId && await env.DB.prepare(
+              "SELECT id FROM pairings WHERE id = ? AND web_receiver_id = ? AND revoked_at IS NOT NULL"
+            ).bind(code, status.attemptId).first();
+            if (!persisted) return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+          } catch {
+            return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+          }
+        }
+      }
       if (action === "revoke" && response.ok) {
         const headers = new Headers(response.headers);
         if (headers.get(REVOKE_PERSISTED_HEADER) !== "1") {
