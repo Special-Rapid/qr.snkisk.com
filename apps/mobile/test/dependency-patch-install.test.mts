@@ -33,7 +33,10 @@ test('patch適用: 再実行を許可し未知sourceでは全対象を変更し�
     }
     const decoder = join(temp, 'node_modules', 'decode-uri-component');
     mkdirSync(decoder, { recursive: true });
-    writeFileSync(join(decoder, 'package.json'), JSON.stringify({ version: '0.5.0', main: 'index.js' }));
+    const requireFromQueryString = createRequire(require.resolve('query-string'));
+    const decoderPackage = join(dirname(requireFromQueryString.resolve('decode-uri-component')), 'package.json');
+    const { version: decoderVersion } = JSON.parse(readFileSync(decoderPackage, 'utf8')) as { version: string };
+    writeFileSync(join(decoder, 'package.json'), JSON.stringify({ version: decoderVersion, main: 'index.js' }));
     writeFileSync(join(decoder, 'index.js'), '');
     const run = () => spawnSync(process.execPath, [join(scripts, 'patch-dependency-security.mts')], { cwd: temp });
     assert.equal(run().status, 0);
@@ -44,8 +47,11 @@ test('patch適用: 再実行を許可し未知sourceでは全対象を変更し�
     const before = files.map(file => readFileSync(file, 'utf8'));
     assert.notEqual(run().status, 0);
     assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before);
+    writeFileSync(files[files.length - 1], patched[patched.length - 1]);
     writeFileSync(join(decoder, 'package.json'), JSON.stringify({ version: '0.4.2', main: 'index.js' }));
-    assert.notEqual(run().status, 0);
-    assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before);
+    const wrongVersion = run();
+    assert.notEqual(wrongVersion.status, 0);
+    assert.match(wrongVersion.stderr.toString('utf8'), /decode-uri-component: 互換性を確認したversionではありません/);
+    assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), patched);
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });

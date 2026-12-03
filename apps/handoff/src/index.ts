@@ -184,7 +184,7 @@ export class PairingRoom extends DurableObject<Env> {
       return true;
     });
     if (!created) return json({ error: "code_in_use" }, 409);
-    return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, token });
+    return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, attemptId: session.web.id, token });
   }
 
   private async claim(body: Record<string, unknown>) {
@@ -214,7 +214,7 @@ export class PairingRoom extends DurableObject<Env> {
     });
     if (saved !== "claimed") return json({ error: saved }, saved === "expired" ? 410 : 409);
     this.broadcast({ type: "claimed", phrase: session.phrase, mobileLabel: session.mobile.label });
-    return json({ code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.mobile.id, token });
+    return json({ code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.mobile.id, attemptId: session.web.id, token });
   }
 
   private async confirm(body: Record<string, unknown>) {
@@ -222,10 +222,13 @@ export class PairingRoom extends DurableObject<Env> {
     if (!stored) return json({ error: "not_found" }, 404);
     const authenticated = await this.authorizeSessionReceiver(stored, body);
     if (!authenticated) return json({ error: "unauthorized" }, 401);
+    if (body.attemptId !== undefined && body.attemptId !== stored.web.id) {
+      return json({ error: "pair_attempt_changed" }, 409);
+    }
     const session = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       const receiver = body.role === "web" ? current?.web : current?.mobile;
-      if (!current || receiver?.id !== authenticated.id) return null;
+      if (!current || current.web.id !== stored.web.id || receiver?.id !== authenticated.id) return null;
       if (current.status === "paired") return current;
       const now = Date.now();
       if (current.status !== "pending" || (!current.persistingPair && current.expiresAt <= now)) return null;
@@ -246,7 +249,7 @@ export class PairingRoom extends DurableObject<Env> {
       if (session.status === "pending" && session.pairRetryAt !== undefined) {
         return json({ error: "pair_limit_or_unavailable" }, 409);
       }
-      return json({ status: session.status, phrase: session.phrase, peerConfirmed: session.web.confirmed && session.mobile?.confirmed });
+      return json({ status: session.status, phrase: session.phrase, attemptId: session.web.id, peerConfirmed: session.web.confirmed && session.mobile?.confirmed });
     }
     try {
       const complete = await this.finishPairing(session, true);
@@ -255,7 +258,7 @@ export class PairingRoom extends DurableObject<Env> {
         return json({ error: "pairing_retry_pending" }, 503);
       }
       if (paired.status !== "paired") return json({ error: "pair_limit_or_unavailable" }, 409);
-      return json({ status: paired.status, phrase: paired.phrase, peerConfirmed: true });
+      return json({ status: paired.status, phrase: paired.phrase, attemptId: paired.web.id, peerConfirmed: true });
     } catch {
       return json({ error: "pairing_retry_pending" }, 503);
     }
@@ -324,10 +327,12 @@ export class PairingRoom extends DurableObject<Env> {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
     const receiver = role === "web" ? session.web : role === "mobile" ? session.mobile : undefined;
     if (!receiver || receiver.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+    const attemptId = request.headers.get("x-qr-pair-attempt");
+    if (attemptId !== null && attemptId !== session.web.id) return json({ error: "pair_attempt_changed" }, 409);
     const status = session.status === "pending" && !session.persistingPair && session.expiresAt <= Date.now()
       ? "expired" : session.status;
     const mobileLabel = session.mobile ? (await this.env.DB.prepare("SELECT label FROM receivers WHERE id = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(session.mobile.id).first<{ label: string }>())?.label ?? session.mobile.label : null;
-    return json({ status, code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: receiver.id, selfConfirmed: receiver.confirmed, peerLabel: role === "web" ? mobileLabel : session.web.label, peerConfirmed: role === "web" ? session.mobile?.confirmed ?? false : session.web.confirmed });
+    return json({ status, code: session.code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: receiver.id, attemptId: session.web.id, selfConfirmed: receiver.confirmed, peerLabel: role === "web" ? mobileLabel : session.web.label, peerConfirmed: role === "web" ? session.mobile?.confirmed ?? false : session.web.confirmed });
   }
 
   private async createHandoff(body: Record<string, unknown>) {
@@ -1043,7 +1048,7 @@ function connectorProtocolToken(request: Request) { return request.headers.get("
 function corsHeaders(request: Request): Record<string, string> {
   const origin = request.headers.get("origin");
   return origin === "https://qr.snkisk.com" || origin?.startsWith("http://localhost:") || origin?.startsWith("chrome-extension://")
-    ? { "access-control-allow-origin": origin, "access-control-allow-headers": "authorization, content-type, x-qr-role", "access-control-allow-methods": "GET, POST, OPTIONS", "vary": "Origin" }
+    ? { "access-control-allow-origin": origin, "access-control-allow-headers": "authorization, content-type, x-qr-role, x-qr-pair-attempt", "access-control-allow-methods": "GET, POST, OPTIONS", "vary": "Origin" }
     : {};
 }
 function withCors(response: Response, request: Request) {
