@@ -235,6 +235,43 @@ describe('handoff Worker integration', () => {
     await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
   });
 
+  it('keeps receiver records unchanged when a previously registered phone is retired during confirmation', async () => {
+    const create = () => api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    const claim = (code: string, body: string) => api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body });
+    const confirmWeb = (code: string, cookie: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', headers: { cookie }, body: '{}'
+    });
+    const confirmMobile = (code: string, token: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token })
+    });
+
+    const first = await create();
+    const existing = await first.json<{ code: string }>();
+    const claimed = await claim(existing.code, '{}');
+    const phone = await claimed.json<{ token: string; receiverId: string }>();
+    await confirmWeb(existing.code, first.headers.get('set-cookie')!);
+    await expect((await confirmMobile(existing.code, phone.token)).json()).resolves.toMatchObject({ status: 'paired' });
+
+    const next = await create();
+    const pending = await next.json<{ code: string; receiverId: string }>();
+    expect((await claim(pending.code, JSON.stringify({
+      mobileReceiverId: phone.receiverId, mobileToken: phone.token
+    }))).status).toBe(200);
+    expect((await confirmWeb(pending.code, next.headers.get('set-cookie')!)).status).toBe(200);
+
+    const retiredAt = Date.now();
+    await env.DB.prepare('UPDATE receivers SET revoked_at = ? WHERE id = ?').bind(retiredAt, phone.receiverId).run();
+    const rejected = await confirmMobile(pending.code, phone.token);
+    expect(rejected.status).toBe(409);
+    await expect(rejected.json()).resolves.toEqual({ error: 'pair_limit_or_unavailable' });
+    expect(await env.DB.prepare('SELECT id FROM receivers WHERE id = ?').bind(pending.receiverId).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(pending.code).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT mobile_receiver_id FROM pairings WHERE id = ?').bind(existing.code)
+      .first('mobile_receiver_id')).toBe(phone.receiverId);
+    expect(await env.DB.prepare('SELECT revoked_at FROM receivers WHERE id = ?').bind(phone.receiverId)
+      .first('revoked_at')).toBe(retiredAt);
+  });
+
   it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
     expect(created.status).toBe(200);
