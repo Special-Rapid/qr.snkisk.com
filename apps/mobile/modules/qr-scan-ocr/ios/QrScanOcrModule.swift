@@ -1,9 +1,6 @@
 import ExpoModulesCore
-import ImageIO
-import UIKit
+import Foundation
 import Vision
-
-private let imageMaximumPixels = 32_000_000
 
 public class QrScanOcrModule: Module {
   private let sharedImages = SharedImageStorage.appGroupStorage()
@@ -12,10 +9,7 @@ public class QrScanOcrModule: Module {
     Name("QrScanOcr")
 
     AsyncFunction("recognizeUrlText") { (uri: String) -> [String: Any] in
-      guard let url = URL(string: uri), url.isFileURL,
-            canDecodeImage(url),
-            let image = UIImage(contentsOfFile: url.path),
-            let cgImage = image.cgImage else {
+      guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
         throw Exception(name: "OCR_IMAGE_UNAVAILABLE", description: "The captured image could not be read on this device.")
       }
 
@@ -24,13 +18,11 @@ public class QrScanOcrModule: Module {
       request.usesLanguageCorrection = false
       request.recognitionLanguages = ["en_US"]
 
-      let orientation = visionOrientation(from: image.imageOrientation)
-      let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
       try handler.perform([request])
 
-      let isQuarterTurn = orientation == .left || orientation == .leftMirrored || orientation == .right || orientation == .rightMirrored
-      let width = CGFloat(isQuarterTurn ? cgImage.height : cgImage.width)
-      let height = CGFloat(isQuarterTurn ? cgImage.width : cgImage.height)
+      let width = CGFloat(cgImage.width)
+      let height = CGFloat(cgImage.height)
       let blocks: [[String: Any]] = (request.results ?? []).compactMap { observation -> [String: Any]? in
         guard let recognized = observation.topCandidates(1).first else { return nil }
         let box = observation.boundingBox
@@ -50,10 +42,7 @@ public class QrScanOcrModule: Module {
     }
 
     AsyncFunction("recognizeSharedImage") { (uri: String) -> [String: Any] in
-      guard let url = URL(string: uri), url.isFileURL,
-            canDecodeImage(url),
-            let image = UIImage(contentsOfFile: url.path),
-            let cgImage = image.cgImage else {
+      guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
         throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "The shared image could not be read on this device.")
       }
 
@@ -62,13 +51,13 @@ public class QrScanOcrModule: Module {
       textRequest.usesLanguageCorrection = false
       textRequest.recognitionLanguages = ["en_US"]
       let barcodeRequest = VNDetectBarcodesRequest()
-      let orientation = visionOrientation(from: image.imageOrientation)
-      let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-      try handler.perform([textRequest, barcodeRequest])
+      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+      // Keep detections from either Vision request if the other request fails.
+      let barcodeRecognition = Result { try handler.perform([barcodeRequest]) }
+      let textRecognition = Result { try handler.perform([textRequest]) }
 
-      let isQuarterTurn = orientation == .left || orientation == .leftMirrored || orientation == .right || orientation == .rightMirrored
-      let width = CGFloat(isQuarterTurn ? cgImage.height : cgImage.width)
-      let height = CGFloat(isQuarterTurn ? cgImage.width : cgImage.height)
+      let width = CGFloat(cgImage.width)
+      let height = CGFloat(cgImage.height)
       let blocks: [[String: Any]] = (textRequest.results ?? []).compactMap { observation -> [String: Any]? in
         guard let recognized = observation.topCandidates(1).first else { return nil }
         let box = observation.boundingBox
@@ -92,7 +81,14 @@ public class QrScanOcrModule: Module {
           ]
         ]
       }
-      return ["blocks": blocks, "barcodes": barcodes, "width": width, "height": height]
+      var result: [String: Any] = ["blocks": blocks, "barcodes": barcodes, "width": width, "height": height]
+      if blocks.isEmpty && barcodes.isEmpty {
+        try barcodeRecognition.get()
+        try textRecognition.get()
+      } else {
+        result["previewUri"] = QrScanImageDecoder.previewDataURI(for: cgImage)
+      }
+      return result
     }
 
     AsyncFunction("consumeSharedImage") { (token: String) -> String in
@@ -106,31 +102,5 @@ public class QrScanOcrModule: Module {
       self.sharedImages?.remove(token) ?? false
     }
 
-  }
-}
-
-private func canDecodeImage(_ url: URL) -> Bool {
-  guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-        size > 0, size <= SharedImageStorage.maximumImageBytes,
-        let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
-        let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
-        let height = properties[kCGImagePropertyPixelHeight as String] as? Int else {
-    return false
-  }
-  return width > 0 && height > 0 && width <= imageMaximumPixels / height
-}
-
-private func visionOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
-  switch orientation {
-  case .up: return .up
-  case .upMirrored: return .upMirrored
-  case .down: return .down
-  case .downMirrored: return .downMirrored
-  case .left: return .left
-  case .leftMirrored: return .leftMirrored
-  case .right: return .right
-  case .rightMirrored: return .rightMirrored
-  @unknown default: return .up
   }
 }
