@@ -1,6 +1,6 @@
 {
   "package": "@expo/log-box",
-  "version": "57.0.3",
+  "version": "57.0.5",
   "description": "Enable LogBox WebView debugging only when the host application is debuggable. Backport the sink guard from upstream 58.0.13 without changing SDK57 APIs.",
   "files": [
     {
