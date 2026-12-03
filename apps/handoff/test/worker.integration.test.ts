@@ -21,6 +21,7 @@ beforeEach(async () => {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
       await state.storage.delete('attempts');
+      await state.storage.deleteAlarm();
     });
   }
 });
@@ -30,9 +31,87 @@ async function api(path: string, init: RequestInit = {}) {
 }
 
 describe('handoff Worker integration', () => {
+  it('expires stored rate-limit attempts without removing an active window', async () => {
+    const limiter = env.PAIR_DO.getByName('rate:fixture-idle-window');
+    const now = Date.now();
+    const recent = Array.from({ length: 20 }, () => now - 500);
+    const deadline = recent[0]! + 60_000;
+
+    await runInDurableObject(limiter, async (instance, state) => {
+      await state.storage.put('attempts', recent);
+      await instance.alarm();
+      expect(await state.storage.get('attempts')).toEqual(recent);
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      await state.storage.deleteAlarm();
+    });
+
+    const limited = await limiter.fetch('https://pair.internal/rate', { method: 'POST' });
+    expect(limited.status).toBe(429);
+    await runInDurableObject(limiter, async (instance, state) => {
+      expect(await state.storage.getAlarm()).toBe(deadline);
+      await state.storage.put('attempts', [now - 60_001]);
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      await instance.alarm();
+      expect(await state.storage.get('attempts')).toBeUndefined();
+    });
+
+    const allowed = await limiter.fetch('https://pair.internal/rate', { method: 'POST' });
+    expect(allowed.status).toBe(200);
+    await runInDurableObject(limiter, async (_room, state) => {
+      const attempts = await state.storage.get<number[]>('attempts');
+      expect(attempts).toHaveLength(1);
+      expect(await state.storage.getAlarm()).toBe(attempts![0]! + 60_000);
+    });
+  });
+
   it('limits the bytes read for a public JSON request', async () => {
     const response = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'x'.repeat(32 * 1024) }) });
     expect(response.status).toBe(413);
+  });
+
+  it('confirms only the requested authenticated pairing attempt and accepts an omitted legacy identifier', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(created.status).toBe(200);
+    const pair = await created.json<{ code: string; receiverId: string; attemptId: string }>();
+    expect(pair.attemptId).toBe(pair.receiverId);
+    const path = `/api/v1/pairs/${pair.code}`;
+    const claimed = await api(`${path}/claim`, { method: 'POST', body: '{}' });
+    expect(claimed.status).toBe(200);
+    const mobile = await claimed.json<{ receiverId: string; token: string; attemptId: string }>();
+    expect(mobile.attemptId).toBe(pair.attemptId);
+
+    const currentMobile = { authorization: `Bearer ${mobile.token}`, 'x-qr-role': 'mobile' };
+    const previousAttempt = crypto.randomUUID();
+    const denied = await api(`${path}/status`, {
+      headers: { 'x-qr-role': 'mobile', 'x-qr-pair-attempt': previousAttempt },
+    });
+    expect(denied.status).toBe(401);
+    const changed = await api(`${path}/status`, {
+      headers: { ...currentMobile, 'x-qr-pair-attempt': previousAttempt },
+    });
+    expect(changed.status).toBe(409);
+    await expect(changed.json()).resolves.toEqual({ error: 'pair_attempt_changed' });
+
+    const web = { cookie: created.headers.get('set-cookie')! };
+    const stale = await api(`${path}/confirm`, {
+      method: 'POST', headers: web, body: JSON.stringify({ attemptId: previousAttempt }),
+    });
+    expect(stale.status).toBe(409);
+    const unchanged = await api(`${path}/status`, { headers: { ...web, 'x-qr-pair-attempt': pair.attemptId } });
+    await expect(unchanged.json()).resolves.toMatchObject({
+      status: 'pending', selfConfirmed: false, attemptId: pair.attemptId,
+    });
+
+    const confirmed = await api(`${path}/confirm`, {
+      method: 'POST', headers: web, body: JSON.stringify({ attemptId: pair.attemptId }),
+    });
+    expect(confirmed.status).toBe(200);
+    await expect(confirmed.json()).resolves.toMatchObject({ attemptId: pair.attemptId });
+    const legacyMobile = await api(`${path}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }),
+    });
+    await expect(legacyMobile.json()).resolves.toMatchObject({ status: 'paired', attemptId: pair.attemptId });
   });
 
   it('does not read the body before required identity inputs are present', async () => {
