@@ -1,8 +1,21 @@
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 final class SharedImageStorage {
+  struct PendingImage {
+    let token: String
+    let sharedAt: Date
+  }
+
   static let maximumImageBytes = 24 * 1024 * 1024
+  static let readableImageTypes = Set(
+    (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).filter {
+      UTType($0)?.conforms(to: .image) == true
+    }
+  )
+  private static let maximumSourcePixels = 32_000_000
   private static let maximumPendingImages = 4
   private static let maximumStoredBytes = 64 * 1024 * 1024
   private static let maximumAge: TimeInterval = 5 * 60
@@ -24,6 +37,24 @@ final class SharedImageStorage {
       .map { SharedImageStorage(directory: $0.appendingPathComponent("shared-images", isDirectory: true)) }
   }
 
+  static func imageSourceForDecoding(at url: URL) -> (source: CGImageSource, index: Int)? {
+    let options = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+          let imageType = CGImageSourceGetType(source) as String?,
+          readableImageTypes.contains(imageType),
+          CGImageSourceGetCount(source) > 0 else { return nil }
+    let index = CGImageSourceGetPrimaryImageIndex(source)
+    guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
+          let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
+          admitsPixelDimensions(width: width, height: height) else { return nil }
+    return (source, index)
+  }
+
+  static func admitsPixelDimensions(width: Int, height: Int) -> Bool {
+    width > 0 && height > 0 && width <= maximumSourcePixels / height
+  }
+
   static func openProviderImage(_ url: URL) throws -> FileHandle {
     let source = try openFile(url, flags: O_RDONLY | O_NONBLOCK)
     let size = try regularFileSize(source)
@@ -31,7 +62,7 @@ final class SharedImageStorage {
     return source
   }
 
-  func store(_ source: FileHandle, clock: () -> Date = Date.init) throws -> String {
+  func store(_ source: FileHandle, clock: () -> Date = Date.init, validate: (URL) throws -> Void = { _ in }) throws -> String {
     try withDirectoryLock {
       let available = try remainingCapacity(now: clock())
       let byteLimit = min(available, Self.maximumImageBytes)
@@ -53,6 +84,7 @@ final class SharedImageStorage {
       }
       guard written > 0 else { throw CocoaError(.fileReadCorruptFile) }
       try output.close()
+      try validate(staging)
       try files.setAttributes([.modificationDate: clock()], ofItemAtPath: staging.path)
       try files.moveItem(at: staging, to: imageURL(token))
       return token
@@ -76,6 +108,30 @@ final class SharedImageStorage {
         pinnedImages[token] = image
         return url
       }
+    }
+  }
+
+  func pendingImages(now: Date = Date()) throws -> [PendingImage] {
+    try withDirectoryLock {
+      let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+      let pending: [PendingImage] = entries.compactMap { url in
+        guard url.pathExtension == "image" else { return nil }
+        let token = url.deletingPathExtension().lastPathComponent
+        guard Self.isToken(token),
+              let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let image = try? Self.openFile(url, flags: O_RDONLY | O_NONBLOCK),
+              let bytes = try? Self.regularFileSize(image),
+              bytes > 0, bytes <= Self.maximumImageBytes else { return nil }
+        if now.timeIntervalSince(date) >= Self.maximumAge {
+          _ = try? removeIfUnused(url)
+          return nil
+        }
+        return PendingImage(token: token, sharedAt: date)
+      }
+      return Array(pending.sorted {
+        if $0.sharedAt == $1.sharedAt { return $0.token < $1.token }
+        return $0.sharedAt > $1.sharedAt
+      }.prefix(Self.maximumPendingImages))
     }
   }
 
