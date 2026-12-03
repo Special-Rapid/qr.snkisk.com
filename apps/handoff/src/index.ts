@@ -30,6 +30,10 @@ type PairSession = {
   persistingPair?: boolean;
   pairRetryCount?: number;
   pairRetryAt?: number;
+  revokeRequestedAt?: number;
+  revokeRequestedBy?: ReceiverRole;
+  revokeRetryDelayMs?: number;
+  revokePersisted?: boolean;
 };
 
 type HandoffEvent = {
@@ -66,6 +70,9 @@ const MAX_ACTIVE_PAIRINGS = 20;
 const RATE_WINDOW_MS = 60_000;
 const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
+const PAIR_REVOKE_RETRY_MS = 5_000;
+const MAX_PAIR_REVOKE_RETRY_MS = 15 * 60_000;
+const REVOKE_PERSISTED_HEADER = "x-qr-internal-revoke-persisted";
 const MAX_RETAINED_HANDOFFS = 256;
 const MAX_HANDOFF_QUEUE_BYTES = 1024 * 1024;
 const MAX_WEB_PUSH_CHANNELS = 4;
@@ -87,6 +94,7 @@ export class PairingRoom extends DurableObject<Env> {
   private readonly sessionKey = "pair-session";
   private readonly eventsKey = "handoff-events";
   private pairingWrite: Promise<PairSession | null> | null = null;
+  private revocationWrite: Promise<boolean> | null = null;
 
   async fetch(request: Request) {
     const url = new URL(request.url);
@@ -128,7 +136,7 @@ export class PairingRoom extends DurableObject<Env> {
       const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
       const events = current.filter((event) => event.expiresAt > now);
       if (events.length !== current.length) await transaction.put(this.eventsKey, events);
-      if (!session?.persistingPair) {
+      if (!session?.persistingPair && session?.revokeRequestedAt === undefined) {
         const next = this.nextAlarm(session, events);
         if (next !== null) await transaction.setAlarm(next);
       }
@@ -137,6 +145,24 @@ export class PairingRoom extends DurableObject<Env> {
     if (expired) this.broadcast({ type: "expired" });
     if (session?.persistingPair) {
       await this.finishPairing(session).catch(() => {});
+    }
+    if (session?.status === "revoked" && session.revokeRequestedAt !== undefined && !session.revokePersisted) {
+      try {
+        // A confirmed generation mismatch stays pending for reconciliation;
+        // an unknown result is retried at the next durable deadline.
+        await this.finishRevocation(session);
+      } catch {
+        await this.ctx.storage.transaction(async (transaction) => {
+          const current = await transaction.get<PairSession>(this.sessionKey);
+          if (current?.status !== "revoked" || current.web.id !== session.web.id
+            || current.revokePersisted || current.revokeRequestedAt !== session.revokeRequestedAt) return;
+          current.revokeRetryDelayMs = Math.min(
+            (current.revokeRetryDelayMs ?? PAIR_REVOKE_RETRY_MS) * 2, MAX_PAIR_REVOKE_RETRY_MS
+          );
+          await transaction.put(this.sessionKey, current);
+          await transaction.setAlarm(Date.now() + current.revokeRetryDelayMs);
+        });
+      }
     }
   }
 
@@ -324,6 +350,9 @@ export class PairingRoom extends DurableObject<Env> {
     if (!receiver || receiver.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
     const attemptId = request.headers.get("x-qr-pair-attempt");
     if (attemptId !== null && attemptId !== session.web.id) return json({ error: "pair_attempt_changed" }, 409);
+    if (session.revokeRequestedAt !== undefined && !session.revokePersisted) {
+      return json({ error: "pairing_retry_pending" }, 503);
+    }
     const status = session.status === "pending" && !session.persistingPair && session.expiresAt <= Date.now()
       ? "expired" : session.status;
     const mobileLabel = session.mobile ? (await this.env.DB.prepare("SELECT label FROM receivers WHERE id = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(session.mobile.id).first<{ label: string }>())?.label ?? session.mobile.label : null;
@@ -349,11 +378,12 @@ export class PairingRoom extends DurableObject<Env> {
         return { error: "queue_full", status: 429 } as const;
       }
       await transaction.put(this.eventsKey, active);
-      return { session, events: active };
+      const deadline = this.nextAlarm(session, active);
+      if (deadline !== null) await transaction.setAlarm(deadline);
+      return { session };
     });
     if ("error" in saved) return json({ error: saved.error }, saved.status);
-    const { session, events } = saved;
-    await this.scheduleAlarm(session, events);
+    const { session } = saved;
     const webCount = this.ctx.getWebSockets("web").length;
     const connectorSockets = webCount > 0
       ? []
@@ -427,21 +457,64 @@ export class PairingRoom extends DurableObject<Env> {
     if (!session) return json({ error: "not_found" }, 404);
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
-    if (session.status === "revoked") return json({ status: "revoked" });
-    if (session.status !== "paired") return json({ error: "not_paired" }, 409);
-    session.status = "revoked";
-    const revoked = await this.ctx.storage.transaction(async (transaction) => {
+    const revoking = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
-      if (current?.status !== "paired" || current.web.id !== session.web.id) return false;
-      await transaction.put(this.sessionKey, session);
+      if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id
+        || (current.status !== "paired" && current.status !== "revoked")) return null;
+      if (current.revokePersisted) return current;
+
+      const now = Date.now();
+      current.status = "revoked";
+      current.revokeRequestedAt ??= now;
+      current.revokeRequestedBy ??= receiver.id === current.web.id ? "web" : "mobile";
+      await transaction.put(this.sessionKey, current);
       await transaction.delete(this.eventsKey);
-      return true;
+      const deadline = now + PAIR_REVOKE_RETRY_MS;
+      const scheduled = await transaction.getAlarm();
+      if (scheduled === null || scheduled > deadline) await transaction.setAlarm(deadline);
+      return current;
     });
-    if (!revoked) return json({ error: "not_paired" }, 409);
-    await this.ctx.storage.deleteAlarm();
-    this.broadcast({ type: "revoked", by: receiver.label });
+    if (!revoking) return json({ error: "not_paired" }, 409);
+    try {
+      if (revoking.revokePersisted || await this.finishRevocation(revoking)) {
+        const response = json({ status: "revoked" });
+        response.headers.set(REVOKE_PERSISTED_HEADER, "1");
+        return response;
+      }
+    } catch {
+      // The persisted intention and alarm survive an unconfirmed D1 result.
+    }
+    return json({ error: "pairing_retry_pending" }, 503);
+  }
+
+  private finishRevocation(session: PairSession): Promise<boolean> {
+    this.revocationWrite ??= this.commitRevocation(session).finally(() => { this.revocationWrite = null; });
+    return this.revocationWrite;
+  }
+
+  private async commitRevocation(session: PairSession): Promise<boolean> {
+    if (!session.mobile || session.revokeRequestedAt === undefined) return false;
+    const persisted = await revokePersistedPair(this.env, session.code, {
+      webId: session.web.id, mobileId: session.mobile.id, requestedAt: session.revokeRequestedAt
+    });
+    if (!persisted) return false;
+    const notification = await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      if (current?.status !== "revoked" || current.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id
+        || current.revokeRequestedAt !== session.revokeRequestedAt) return null;
+      const by = current.revokeRequestedBy === "mobile" ? current.mobile?.label ?? current.web.label : current.web.label;
+      delete current.revokeRequestedAt;
+      delete current.revokeRequestedBy;
+      delete current.revokeRetryDelayMs;
+      current.revokePersisted = true;
+      await transaction.put(this.sessionKey, current);
+      await transaction.deleteAlarm();
+      return { type: "revoked", by };
+    });
+    if (!notification) return false;
+    this.broadcast(notification);
     for (const socket of this.ctx.getWebSockets()) socket.close(1000, "pair revoked");
-    return json({ status: "revoked" });
+    return true;
   }
 
   private async disconnectConnectors() {
@@ -599,11 +672,6 @@ export class PairingRoom extends DurableObject<Env> {
     return deadlines.length ? Math.min(...deadlines) : null;
   }
 
-  private async scheduleAlarm(session: PairSession | null, events: HandoffEvent[]) {
-    const deadline = this.nextAlarm(session, events);
-    if (deadline !== null) await this.ctx.storage.setAlarm(deadline);
-  }
-
 }
 
 export default {
@@ -730,10 +798,27 @@ export default {
         forwardedBody = JSON.stringify({ ...body, role: "web", token: webToken });
         headers.set("content-type", "application/json");
       }
-      const response = await pairStub(env, code).fetch(new Request(forwardUrl, { method: request.method, headers, body: forwardedBody }));
+      const room = pairStub(env, code);
+      const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody });
+      const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
+      const response = await room.fetch(forwarded);
       if (action === "revoke" && response.ok) {
-        await revokePersistedPair(env, code);
-        if (webToken && !bearerToken(request)) return clearPairCookie(response, request, code);
+        const headers = new Headers(response.headers);
+        if (headers.get(REVOKE_PERSISTED_HEADER) !== "1") {
+          // A room running the previous version still leaves D1 to the Worker.
+          try {
+            if (!revokeRequest || !await finishLegacyRevocation(env, code, room, revokeRequest)) {
+              return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+            }
+          } catch {
+            return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+          }
+        } else if (revokeRequest?.body) {
+          void revokeRequest.body.cancel().catch(() => {});
+        }
+        headers.delete(REVOKE_PERSISTED_HEADER);
+        const result = new Response(response.body, { status: response.status, headers });
+        return webToken && !bearerToken(request) ? clearPairCookie(result, request, code) : withCors(result, request);
       }
       return withCors(response, request);
     }
@@ -896,7 +981,7 @@ async function saveWebPushSubscription(request: Request, env: Env, code: string,
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   const subscription = parsePushSubscription(body?.subscription);
   if (!subscription) return json({ error: "invalid_subscription" }, 400);
-  if (!await saveWebPushChannel(env, membership.receiverId, subscription)) return json({ error: "push_subscription_unavailable" }, 409);
+  if (!await saveWebPushChannel(env, code, membership.receiverId, subscription)) return json({ error: "push_subscription_unavailable" }, 409);
   return json({ status: "subscribed" }, 201);
 }
 
@@ -913,7 +998,12 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
   if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
   const token = (direct ? CONNECTOR_LINK_PREFIX : "") + createOpaqueToken();
   const now = Date.now();
-  await env.DB.prepare("INSERT INTO connector_link_tokens (token_hash, receiver_id, pairing_id, extension_id, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
+  const inserted = await env.DB.prepare(`INSERT INTO connector_link_tokens
+    (token_hash, receiver_id, pairing_id, extension_id, expires_at, created_at)
+    SELECT ?1, r.id, p.id, ?4, ?5, ?6 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+    WHERE p.id = ?3 AND r.id = ?2 AND p.revoked_at IS NULL AND r.kind = 'web' AND r.revoked_at IS NULL`)
+    .bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
+  if (inserted.meta.changes !== 1) return json({ error: "unauthorized" }, 401);
   return json({ token, delivery: direct ? CONNECTOR_LINK_PROTOCOL : "page-bridge", expiresAt: now + CONNECTOR_LINK_TTL_MS });
 }
 
@@ -980,17 +1070,20 @@ async function claimExtensionConnector(request: Request, env: Env) {
   return json({ connector: { id: connectorId, token: connectorToken, code: link.pairing_id, extensionId } }, 201);
 }
 
-async function saveWebPushChannel(env: Env, receiverId: string, subscription: PushSubscriptionInput) {
+async function saveWebPushChannel(env: Env, code: string, receiverId: string, subscription: PushSubscriptionInput) {
   const now = Date.now();
   const saved = await env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, kind, endpoint, p256dh, auth, created_at, updated_at)
     SELECT ?1, ?2, 'web_push', ?3, ?4, ?5, ?6, ?6
-    WHERE EXISTS (SELECT 1 FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND endpoint = ?3 AND revoked_at IS NULL)
-      OR (SELECT COUNT(*) FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND revoked_at IS NULL) < ?7
+    WHERE EXISTS (SELECT 1 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+      WHERE p.id = ?8 AND r.id = ?2 AND p.revoked_at IS NULL AND r.kind = 'web' AND r.revoked_at IS NULL)
+      AND (EXISTS (SELECT 1 FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND endpoint = ?3 AND revoked_at IS NULL)
+        OR (SELECT COUNT(*) FROM receiver_delivery_channels WHERE receiver_id = ?2 AND kind = 'web_push' AND revoked_at IS NULL) < ?7)
     ON CONFLICT(endpoint) WHERE revoked_at IS NULL DO UPDATE
     SET receiver_id = excluded.receiver_id, p256dh = excluded.p256dh, auth = excluded.auth, updated_at = MAX(excluded.updated_at, receiver_delivery_channels.updated_at + 1)
     WHERE receiver_delivery_channels.kind = 'web_push' AND (receiver_delivery_channels.receiver_id = excluded.receiver_id
       OR (receiver_delivery_channels.p256dh = excluded.p256dh AND receiver_delivery_channels.auth = excluded.auth))`)
-    .bind(crypto.randomUUID(), receiverId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth, now, MAX_WEB_PUSH_CHANNELS).run();
+    .bind(crypto.randomUUID(), receiverId, subscription.endpoint, subscription.keys.p256dh,
+      subscription.keys.auth, now, MAX_WEB_PUSH_CHANNELS, code).run();
   return saved.meta.changes === 1;
 }
 
@@ -1020,15 +1113,36 @@ function extensionOriginId(request: Request) {
   return request.headers.get("origin")?.match(/^chrome-extension:\/\/([a-p]{32})$/)?.[1] ?? "";
 }
 
-async function revokePersistedPair(env: Env, code: string) {
-  const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare("UPDATE pairings SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").bind(now, code),
-    env.DB.prepare("UPDATE connector_link_tokens SET used_at = ? WHERE pairing_id = ? AND used_at IS NULL").bind(now, code),
-    env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE receiver_id = (SELECT web_receiver_id FROM pairings WHERE id = ?) AND revoked_at IS NULL").bind(now, code),
-    env.DB.prepare("UPDATE receiver_connectors SET revoked_at = ? WHERE receiver_id = (SELECT web_receiver_id FROM pairings WHERE id = ?) AND revoked_at IS NULL").bind(now, code),
-    env.DB.prepare("UPDATE receivers SET revoked_at = ? WHERE id = (SELECT web_receiver_id FROM pairings WHERE id = ?) AND revoked_at IS NULL").bind(now, code)
+async function finishLegacyRevocation(env: Env, code: string, room: DurableObjectStub, request: Request) {
+  const body = await request.json<Record<string, unknown>>();
+  const { role, token } = body;
+  if ((role !== "web" && role !== "mobile") || typeof token !== "string") return false;
+  const response = await room.fetch("https://pair.internal/status", {
+    headers: { authorization: `Bearer ${token}`, "x-qr-role": role },
+  });
+  if (!response.ok) return false;
+  const { status, attemptId, receiverId } = await response.json<Record<string, unknown>>();
+  if (status !== "revoked" || typeof attemptId !== "string" || typeof receiverId !== "string"
+    || (role === "web" && attemptId !== receiverId)) return false;
+  return revokePersistedPair(env, code, {
+    webId: attemptId, mobileId: role === "mobile" ? receiverId : undefined, requestedAt: Date.now(),
+  });
+}
+
+async function revokePersistedPair(env: Env, code: string, generation: { webId: string; mobileId?: string; requestedAt: number }) {
+  const match = "id = ?1 AND web_receiver_id = ?2 AND (?3 IS NULL OR mobile_receiver_id = ?3)";
+  const pair = `SELECT web_receiver_id FROM pairings WHERE ${match}`;
+  const identity = [code, generation.webId, generation.mobileId ?? null] as const;
+  const now = generation.requestedAt;
+  const results = await env.DB.batch([
+    env.DB.prepare(`UPDATE pairings SET revoked_at = ?4 WHERE ${match} AND revoked_at IS NULL`).bind(...identity, now),
+    env.DB.prepare(`UPDATE connector_link_tokens SET used_at = ?4 WHERE pairing_id = ?1 AND receiver_id = (${pair}) AND used_at IS NULL`).bind(...identity, now),
+    env.DB.prepare(`UPDATE receiver_delivery_channels SET revoked_at = ?4 WHERE receiver_id = (${pair}) AND revoked_at IS NULL`).bind(...identity, now),
+    env.DB.prepare(`UPDATE receiver_connectors SET revoked_at = ?4 WHERE receiver_id = (${pair}) AND revoked_at IS NULL`).bind(...identity, now),
+    env.DB.prepare(`UPDATE receivers SET revoked_at = ?4 WHERE id = (${pair}) AND revoked_at IS NULL`).bind(...identity, now),
+    env.DB.prepare(`SELECT id FROM pairings WHERE ${match} AND revoked_at IS NOT NULL`).bind(...identity),
   ]);
+  return results[5].results.length === 1;
 }
 
 function pairStub(env: Env, code: string) { return env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${code}`)); }
