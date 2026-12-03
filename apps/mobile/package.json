@@ -5,7 +5,7 @@
   "dependencies": {
     "@expo/ui": "~57.0.12",
     "@react-native-async-storage/async-storage": "^2.2.0",
-    "expo": "~57.0.15",
+    "expo": "~57.0.34",
     "expo-camera": "~57.0.4",
     "expo-clipboard": "~57.0.1",
     "expo-constants": "~57.0.13",
@@ -25,7 +25,7 @@
     "expo-web-browser": "~57.0.2",
     "react": "19.2.3",
     "react-dom": "19.2.3",
-    "react-native": "0.86.2",
+    "react-native": "0.86.3",
     "react-native-gesture-handler": "~2.32.0",
     "react-native-reanimated": "4.5.1",
     "react-native-safe-area-context": "~5.7.0",
