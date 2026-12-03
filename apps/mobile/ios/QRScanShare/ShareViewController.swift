@@ -2,9 +2,14 @@ import UniformTypeIdentifiers
 import UIKit
 
 final class ShareViewController: UIViewController {
+  private enum ValidationError: Error {
+    case unsupportedImage
+  }
+
   private let sharedImages = SharedImageStorage.appGroupStorage()
   private let statusLabel = UILabel()
   private let spinner = UIActivityIndicatorView(style: .medium)
+  private let doneButton = UIButton(type: .system)
 
   override func viewDidLoad() {
     super.viewDidLoad()
@@ -12,17 +17,37 @@ final class ShareViewController: UIViewController {
     statusLabel.text = localized("画像を読み取り用に準備しています…", "Preparing the image for scanning…")
     statusLabel.numberOfLines = 0
     statusLabel.textAlignment = .center
-    statusLabel.translatesAutoresizingMaskIntoConstraints = false
-    spinner.translatesAutoresizingMaskIntoConstraints = false
+    statusLabel.font = .preferredFont(forTextStyle: .body)
+    statusLabel.adjustsFontForContentSizeCategory = true
+    statusLabel.accessibilityIdentifier = "qr-share-status"
+    doneButton.setTitle(localized("閉じる", "Close"), for: .normal)
+    doneButton.titleLabel?.font = .preferredFont(forTextStyle: .body)
+    doneButton.titleLabel?.adjustsFontForContentSizeCategory = true
+    doneButton.accessibilityIdentifier = "qr-share-done"
+    doneButton.isHidden = true
+    doneButton.addTarget(self, action: #selector(closeShare), for: .primaryActionTriggered)
     spinner.startAnimating()
-    view.addSubview(statusLabel)
-    view.addSubview(spinner)
+    let content = UIStackView(arrangedSubviews: [spinner, statusLabel, doneButton])
+    content.axis = .vertical
+    content.spacing = 12
+    content.translatesAutoresizingMaskIntoConstraints = false
+    let scroll = UIScrollView()
+    scroll.translatesAutoresizingMaskIntoConstraints = false
+    view.addSubview(scroll)
+    scroll.addSubview(content)
+    let targetHeight = doneButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+    targetHeight.priority = .defaultHigh
     NSLayoutConstraint.activate([
-      spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-      spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -18),
-      statusLabel.topAnchor.constraint(equalTo: spinner.bottomAnchor, constant: 14),
-      statusLabel.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
-      statusLabel.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor)
+      scroll.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+      scroll.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+      scroll.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+      scroll.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+      content.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 24),
+      content.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -24),
+      content.leadingAnchor.constraint(equalTo: scroll.contentLayoutGuide.leadingAnchor),
+      content.trailingAnchor.constraint(equalTo: scroll.contentLayoutGuide.trailingAnchor),
+      content.widthAnchor.constraint(equalTo: scroll.frameLayoutGuide.widthAnchor),
+      targetHeight
     ])
     receiveImage()
   }
@@ -33,10 +58,13 @@ final class ShareViewController: UIViewController {
       finish(with: localized("画像を共有してから、もう一度試してください。", "Share an image and try again."))
       return
     }
-    provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, error in
+    let imageType = provider.registeredTypeIdentifiers.first {
+      SharedImageStorage.readableImageTypes.contains($0)
+    } ?? UTType.image.identifier
+    provider.loadFileRepresentation(forTypeIdentifier: imageType) { [weak self] url, error in
       guard let self else { return }
       guard let url, error == nil else {
-        self.finish(with: self.localized("画像を受け取れませんでした。もう一度試してください。", "The image could not be received. Try again."))
+        self.finishWithOriginalImageGuidance()
         return
       }
       do {
@@ -47,46 +75,56 @@ final class ShareViewController: UIViewController {
           defer { try? source.close() }
           do {
             guard let storage = self.sharedImages else { throw CocoaError(.fileNoSuchFile) }
-            let token = try storage.store(source)
-            self.openStoredImage(token, storage: storage)
+            _ = try storage.store(source, validate: Self.validateImage)
+            self.finish(with: self.localized(
+              "画像を一時保存しました。QR Scanを開いて「画像読取」から共有した画像を選んでください。",
+              "Image saved temporarily. Open QR Scan and choose the shared image in Image Scan."
+            ))
+          } catch ValidationError.unsupportedImage {
+            self.finishWithUnsupportedImageGuidance()
           } catch {
-            self.finish(with: self.localized("画像を準備できませんでした。もう一度試してください。", "The image could not be prepared. Try again."))
+            self.finishWithOriginalImageGuidance()
           }
         }
+      } catch let error as CocoaError where error.code == .fileReadTooLarge {
+        self.finishWithUnsupportedImageGuidance()
       } catch {
-        self.finish(with: self.localized("画像を準備できませんでした。もう一度試してください。", "The image could not be prepared. Try again."))
+        self.finishWithOriginalImageGuidance()
       }
     }
   }
 
-  private func openStoredImage(_ token: String, storage: SharedImageStorage) {
-    DispatchQueue.main.async {
-      guard let context = self.extensionContext else {
-        DispatchQueue.global(qos: .utility).async { _ = storage.remove(token) }
-        return
-      }
-      let route = URL(string: "qrscan://share-image?token=\(token)")!
-      context.open(route) { accepted in
-        if accepted {
-          DispatchQueue.main.async { context.completeRequest(returningItems: nil) }
-        } else {
-          DispatchQueue.global(qos: .utility).async {
-            _ = storage.remove(token)
-            DispatchQueue.main.async { context.completeRequest(returningItems: nil) }
-          }
-        }
-      }
+  private static func validateImage(_ url: URL) throws {
+    guard SharedImageStorage.imageSourceForDecoding(at: url) != nil else {
+      throw ValidationError.unsupportedImage
     }
+  }
+
+  private func finishWithUnsupportedImageGuidance() {
+    finish(with: localized(
+      "この形式や大きさの画像は読み取れません。JPEGやPNGに変換するか縮小し、QR Scanの「画像読取」で選んでください。",
+      "This image format or size cannot be scanned. Convert it to JPEG or PNG, or reduce its size, then choose it in Image Scan in QR Scan."
+    ))
+  }
+
+  private func finishWithOriginalImageGuidance() {
+    finish(with: localized(
+      "画像を一時保存できませんでした。QR Scanを開いて「画像読取」から元の画像を選んでください。",
+      "The image could not be saved temporarily. Open QR Scan and choose the original from Image Scan."
+    ))
   }
 
   private func finish(with message: String) {
     DispatchQueue.main.async {
       self.spinner.stopAnimating()
       self.statusLabel.text = message
-      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-        self.extensionContext?.cancelRequest(withError: NSError(domain: "QRScanShare", code: 1, userInfo: [NSLocalizedDescriptionKey: message]))
-      }
+      self.doneButton.isHidden = false
+      UIAccessibility.post(notification: .layoutChanged, argument: self.statusLabel)
     }
+  }
+
+  @objc private func closeShare() {
+    extensionContext?.completeRequest(returningItems: nil)
   }
 
   private func localized(_ japanese: String, _ english: String) -> String {

@@ -3,7 +3,6 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum QrScanImageDecoder {
-  private static let maximumSourcePixels = 32_000_000
   private static let maximumDecodedEdge = 4_096
   private static let maximumRasterBytes = 64 * 1024 * 1024
   private static let maximumPreviewEdge = 1_280
@@ -14,15 +13,7 @@ enum QrScanImageDecoder {
           let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
           file.isRegularFile == true,
           let size = file.fileSize, size > 0, size <= SharedImageStorage.maximumImageBytes,
-          let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-      return nil
-    }
-
-    let index = CGImageSourceGetPrimaryImageIndex(source)
-    guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [String: Any],
-          let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
-          let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
-          width > 0, height > 0, width <= maximumSourcePixels / height else {
+          let input = SharedImageStorage.imageSourceForDecoding(at: url) else {
       return nil
     }
 
@@ -34,7 +25,7 @@ enum QrScanImageDecoder {
       kCGImageSourceShouldCacheImmediately: true,
       kCGImageSourceShouldAllowFloat: false,
     ]
-    guard let image = CGImageSourceCreateThumbnailAtIndex(source, index, options as CFDictionary),
+    guard let image = CGImageSourceCreateThumbnailAtIndex(input.source, input.index, options as CFDictionary),
           image.width > 0, image.width <= maximumDecodedEdge,
           image.height > 0, image.height <= maximumDecodedEdge,
           image.bytesPerRow <= maximumRasterBytes / image.height else {
