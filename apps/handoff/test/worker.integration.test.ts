@@ -640,9 +640,40 @@ describe('handoff Worker integration', () => {
     }
     const firstReceipt = handoff.handoffs.find((item) => item.code === firstWeb.code)!;
     const secondReceipt = handoff.handoffs.find((item) => item.code === secondWeb.code)!;
-    await api(`/api/v1/pairs/${firstWeb.code}/ack`, { method: 'POST', body: JSON.stringify({ eventId: firstReceipt.eventId }), headers: { 'content-type': 'application/json', cookie: firstCookie } });
+    const acknowledgeFirst = () => api(`/api/v1/pairs/${firstWeb.code}/ack`, {
+      method: 'POST',
+      body: JSON.stringify({ eventId: firstReceipt.eventId }),
+      headers: { 'content-type': 'application/json', cookie: firstCookie },
+    });
+    const firstAcknowledgement = await acknowledgeFirst();
+    expect(firstAcknowledgement.status).toBe(200);
+    const originalReceipt = await firstAcknowledgement.json<{ status: string; eventId: string; acknowledgedAt: number }>();
+    expect(originalReceipt).toEqual({ status: 'acknowledged', eventId: firstReceipt.eventId, acknowledgedAt: expect.any(Number) });
+
+    // A receiver can retry after the first acknowledgement committed but its response was lost.
+    // Wait for the clock to advance so a timestamp overwrite cannot match by chance.
+    await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(originalReceipt.acknowledgedAt), { interval: 1 });
+    const retries = await Promise.all([acknowledgeFirst(), acknowledgeFirst()]);
+    for (const retry of retries) {
+      expect(retry.status).toBe(200);
+      await expect(retry.json()).resolves.toEqual(originalReceipt);
+    }
+    const firstPair = env.PAIR_DO.getByName(`pair:${firstWeb.code}`);
+    const storedReceipt = await runInDurableObject(firstPair, async (_room, state) => {
+      const events = await state.storage.get<Array<{ id: string; acknowledgedAt?: number }>>('handoff-events');
+      return events?.find(({ id }) => id === firstReceipt.eventId)?.acknowledgedAt;
+    });
+    expect(storedReceipt).toBe(originalReceipt.acknowledgedAt);
     const partial = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
-    await expect(partial.json()).resolves.toMatchObject({ total: 2, acknowledged: 1, pending: 1 });
+    const partialStatus = await partial.json<{ handoffs: Array<{ code: string; eventId: string; status: string }> }>();
+    expect(partialStatus).toMatchObject({ total: 2, acknowledged: 1, pending: 1 });
+    expect(partialStatus.handoffs).toHaveLength(2);
+    expect(partialStatus.handoffs.find(({ code }) => code === firstWeb.code)).toEqual({
+      code: firstWeb.code, eventId: firstReceipt.eventId, status: 'acknowledged',
+    });
+    expect(partialStatus.handoffs.find(({ code }) => code === secondWeb.code)).toEqual({
+      code: secondWeb.code, eventId: secondReceipt.eventId, status: 'pending',
+    });
     await api(`/api/v1/pairs/${secondWeb.code}/ack`, { method: 'POST', body: JSON.stringify({ eventId: secondReceipt.eventId }), headers: { 'content-type': 'application/json', cookie: secondCookie } });
     const complete = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(complete.json()).resolves.toMatchObject({ total: 2, acknowledged: 2, pending: 0 });
