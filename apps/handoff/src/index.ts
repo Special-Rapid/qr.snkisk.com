@@ -30,6 +30,7 @@ type PairSession = {
   persistingPair?: boolean;
   pairRetryCount?: number;
   pairRetryAt?: number;
+  connectorHeartbeatWrites?: { extensionId: string; at: number }[];
 };
 
 type HandoffEvent = {
@@ -53,9 +54,16 @@ type ConnectorRecord = {
   label: string;
 };
 
-type ConnectorAttachment = { role: "connector"; connectorId: string };
+type ConnectorAttachment = { role: "connector"; connectorId: string; receiverId?: string; extensionId?: string; activityAt?: number };
 
 const CONNECTOR_LINK_TTL_MS = 60_000;
+const CONNECTOR_HEARTBEAT_WINDOW_MS = 60_000;
+const MAX_CONNECTOR_HEARTBEAT_WRITES_PER_ROOM = 4;
+const MAX_STRICT_CONNECTOR_SOCKETS_PER_ROOM = 8;
+// A reconnect can overlap the socket that Chrome is replacing.
+const MAX_OPEN_SOCKETS_PER_CONNECTOR = 2;
+const CONNECTOR_IDLE_TIMEOUT_MS = 150_000;
+const CONNECTOR_ACTIVITY_INTERVAL_MS = 15_000;
 const CONNECTOR_PROTOCOL_PREFIX = "qr-scan.";
 const CONNECTOR_LINK_PROTOCOL = "chrome-runtime";
 const CONNECTOR_LINK_PREFIX = "runtime.";
@@ -518,38 +526,131 @@ export class PairingRoom extends DurableObject<Env> {
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
     if (typeof message !== "string") return socket.close(1003, "text only");
     const attachment = socket.deserializeAttachment() as ConnectorAttachment | { role: "web" } | null;
-    if (attachment?.role === "connector") {
-      if (approvedConnectorExtension(this.env) === "") return socket.close(1008, "connector unavailable");
-      await this.env.DB.prepare("UPDATE receiver_connectors SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL").bind(Date.now(), attachment.connectorId).run();
+    if (attachment?.role !== "connector" || socket.readyState !== WebSocket.OPEN) return;
+    const approvedExtension = approvedConnectorExtension(this.env);
+    if (approvedExtension === "") return socket.close(1008, "connector unavailable");
+    if (message !== "ping") return socket.close(1008, "unsupported connector message");
+    const now = Date.now();
+    const { receiverId, extensionId } = attachment;
+    if (approvedExtension && extensionId && approvedExtension !== extensionId) return socket.close(1008, "connector unavailable");
+    // Transport activity does not depend on receiving a room D1 sampling slot.
+    if (attachment.activityAt === undefined || now - attachment.activityAt >= CONNECTOR_ACTIVITY_INTERVAL_MS) {
+      socket.serializeAttachment({ ...attachment, activityAt: now });
     }
+    if (!receiverId || !extensionId) return;
+    const pairCode = await this.ctx.storage.transaction(async (transaction) => {
+      const session = await transaction.get<PairSession>(this.sessionKey);
+      if (session?.status !== "paired" || session.web.id !== receiverId) return null;
+      const recent = (session.connectorHeartbeatWrites ?? []).filter((entry) => entry.at > now - CONNECTOR_HEARTBEAT_WINDOW_MS);
+      if (recent.length >= MAX_CONNECTOR_HEARTBEAT_WRITES_PER_ROOM || recent.some((entry) => entry.extensionId === extensionId)) return null;
+      session.connectorHeartbeatWrites = [...recent, { extensionId, at: now }];
+      await transaction.put(this.sessionKey, session);
+      return session.code;
+    });
+    if (!pairCode) return;
+    const touched = await this.env.DB.prepare(`UPDATE receiver_connectors SET last_seen_at = MAX(last_seen_at, ?1)
+        WHERE id = ?2 AND receiver_id = ?3 AND extension_id = ?4
+          AND revoked_at IS NULL
+          AND EXISTS (SELECT 1 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+            WHERE p.id = ?5 AND r.id = ?3 AND r.kind = 'web' AND p.revoked_at IS NULL AND r.revoked_at IS NULL)
+        RETURNING id`)
+      .bind(now, attachment.connectorId, receiverId, extensionId, pairCode).first<string>("id");
+    if (socket.readyState !== WebSocket.OPEN) return;
+    if (!touched) return socket.close(1008, "connector unavailable");
   }
 
   private async connectorSocket(request: Request, session: PairSession | null) {
-    if (approvedConnectorExtension(this.env) === "") return json({ error: "connector_unavailable" }, 403);
+    const approvedExtension = approvedConnectorExtension(this.env);
+    if (approvedExtension === "") return json({ error: "connector_unavailable" }, 403);
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     const token = request.headers.get("x-qr-connector-token") ?? "";
     if (!session || session.status !== "paired" || !connectorId || !token) return json({ error: "unauthorized" }, 401);
-    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedConnectorExtension(this.env)).first<ConnectorRecord>();
+    const connector = await this.env.DB.prepare("SELECT id, receiver_id, token_hash, extension_id, label FROM receiver_connectors WHERE id = ? AND receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL").bind(connectorId, session.web.id, approvedExtension).first<ConnectorRecord>();
     if (!connector || connector.token_hash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+    const possibleConflicts = this.liveConnectorSockets(Date.now()).filter((socket) => {
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      return attachment?.connectorId !== connectorId && (approvedExtension !== null
+        || attachment?.receiverId !== session.web.id
+        || attachment.extensionId === undefined
+        || attachment.extensionId === connector.extension_id);
+    });
+    let reconciliationFailed = false;
+    if (possibleConflicts.length) {
+      // Re-link can retire a connector while its socket is still open. Do not
+      // re-read the entire legacy membership list on an unrelated connection.
+      try {
+        await this.getActiveConnectorSockets(session.web.id, possibleConflicts);
+      } catch {
+        reconciliationFailed = true;
+      }
+    }
+    const current = await this.getSession();
+    if (current?.status !== "paired" || current.web.id !== session.web.id) return json({ error: "unauthorized" }, 401);
+    const now = Date.now();
+    const liveSockets = this.liveConnectorSockets(now);
+    const existing = liveSockets.filter((socket) => {
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      // An inherited attachment without a verified binding might belong to
+      // this extension. Count it until membership can classify it.
+      return attachment?.connectorId === connectorId
+        || attachment?.receiverId !== current.web.id
+        || attachment.extensionId === undefined
+        || attachment.extensionId === connector.extension_id;
+    });
+    const strictRoomFull = approvedExtension !== null && liveSockets.length >= MAX_STRICT_CONNECTOR_SOCKETS_PER_ROOM;
+    if (existing.length >= MAX_OPEN_SOCKETS_PER_CONNECTOR || strictRoomFull) {
+      if (reconciliationFailed) return json({ error: "connector_temporarily_unavailable" }, 503);
+      return json({ error: "connector_already_connected" }, 409);
+    }
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.ctx.acceptWebSocket(server, ["connector"]);
-    server.serializeAttachment({ role: "connector", connectorId } satisfies ConnectorAttachment);
+    server.serializeAttachment({ role: "connector", connectorId, receiverId: current.web.id, extensionId: connector.extension_id, activityAt: now } satisfies ConnectorAttachment);
     server.send(JSON.stringify({ type: "state", status: session.status }));
     const protocol = request.headers.get("sec-websocket-protocol")?.split(",").map((value) => value.trim()).find((value) => value.startsWith(CONNECTOR_PROTOCOL_PREFIX));
     return new Response(null, { status: 101, headers: protocol ? { "sec-websocket-protocol": protocol } : undefined, webSocket: client });
   }
 
-  private async getActiveConnectorSockets(receiverId: string) {
-    const sockets = this.ctx.getWebSockets("connector");
-    if (!sockets.length || approvedConnectorExtension(this.env) === "") return [];
-    const connectors = await this.env.DB.prepare(
-      "SELECT id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL"
-    ).bind(receiverId, approvedConnectorExtension(this.env)).all<{ id: string }>();
-    const active = new Set(connectors.results.map((connector) => connector.id));
-    return sockets.filter((socket) => {
+  private liveConnectorSockets(now: number) {
+    return this.ctx.getWebSockets("connector").filter((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return false;
       const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
-      return attachment?.role === "connector" && active.has(attachment.connectorId);
+      if (attachment?.role !== "connector") return false;
+      if (attachment.activityAt === undefined) {
+        socket.serializeAttachment({ ...attachment, activityAt: now });
+        return true;
+      }
+      if (now - attachment.activityAt < CONNECTOR_IDLE_TIMEOUT_MS) return true;
+      socket.close(1001, "connector idle");
+      return false;
+    });
+  }
+
+  private async getActiveConnectorSockets(receiverId: string, candidates?: WebSocket[]) {
+    const approvedExtension = approvedConnectorExtension(this.env);
+    if (approvedExtension === "") return [];
+    const sockets = candidates ?? this.liveConnectorSockets(Date.now());
+    if (!sockets.length) return [];
+    const select = "SELECT id, extension_id FROM receiver_connectors WHERE receiver_id = ? AND extension_id = COALESCE(?, extension_id) AND revoked_at IS NULL";
+    const query = candidates
+      ? this.env.DB.prepare(`${select} AND id IN (SELECT value FROM json_each(?))`).bind(
+        receiverId, approvedExtension, JSON.stringify(candidates.map((socket) => (socket.deserializeAttachment() as ConnectorAttachment).connectorId))
+      )
+      : this.env.DB.prepare(select).bind(receiverId, approvedExtension);
+    const connectors = await query.all<{ id: string; extension_id: string }>();
+    const active = new Map(connectors.results.map((connector) => [connector.id, connector.extension_id]));
+    return sockets.filter((socket) => {
+      if (socket.readyState !== WebSocket.OPEN) return false;
+      const attachment = socket.deserializeAttachment() as ConnectorAttachment | null;
+      const extensionId = attachment?.role === "connector" ? active.get(attachment.connectorId) : undefined;
+      if (attachment && extensionId) {
+        if (attachment.receiverId !== receiverId || attachment.extensionId !== extensionId) {
+          socket.serializeAttachment({ ...attachment, receiverId, extensionId });
+        }
+        return true;
+      }
+      socket.close(1008, "connector unavailable");
+      return false;
     });
   }
 
