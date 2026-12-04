@@ -54,7 +54,14 @@ type ConnectorRecord = {
   label: string;
 };
 
-type ConnectorAttachment = { role: "connector"; connectorId: string; receiverId?: string; extensionId?: string; activityAt?: number };
+type ConnectorAttachment = {
+  role: "connector";
+  connectorId: string;
+  receiverId?: string;
+  extensionId?: string;
+  activityAt?: number;
+  heartbeatAttemptAt?: number;
+};
 
 const CONNECTOR_LINK_TTL_MS = 60_000;
 const CONNECTOR_HEARTBEAT_WINDOW_MS = 60_000;
@@ -64,6 +71,7 @@ const MAX_STRICT_CONNECTOR_SOCKETS_PER_ROOM = 8;
 const MAX_OPEN_SOCKETS_PER_CONNECTOR = 2;
 const CONNECTOR_IDLE_TIMEOUT_MS = 150_000;
 const CONNECTOR_ACTIVITY_INTERVAL_MS = 15_000;
+const CONNECTOR_HEARTBEAT_CHECK_INTERVAL_MS = 15_000;
 const CONNECTOR_PROTOCOL_PREFIX = "qr-scan.";
 const CONNECTOR_LINK_PROTOCOL = "chrome-runtime";
 const CONNECTOR_LINK_PREFIX = "runtime.";
@@ -533,11 +541,18 @@ export class PairingRoom extends DurableObject<Env> {
     const now = Date.now();
     const { receiverId, extensionId } = attachment;
     if (approvedExtension && extensionId && approvedExtension !== extensionId) return socket.close(1008, "connector unavailable");
-    // Transport activity does not depend on receiving a room D1 sampling slot.
-    if (attachment.activityAt === undefined || now - attachment.activityAt >= CONNECTOR_ACTIVITY_INTERVAL_MS) {
-      socket.serializeAttachment({ ...attachment, activityAt: now });
+    const refreshActivity = attachment.activityAt === undefined || now - attachment.activityAt >= CONNECTOR_ACTIVITY_INTERVAL_MS;
+    const checkHeartbeat = receiverId && extensionId && (attachment.heartbeatAttemptAt === undefined
+      || now - attachment.heartbeatAttemptAt >= CONNECTOR_HEARTBEAT_CHECK_INTERVAL_MS);
+    if (refreshActivity || checkHeartbeat) {
+      // Transport activity does not depend on receiving a room D1 sampling slot.
+      socket.serializeAttachment({
+        ...attachment,
+        activityAt: refreshActivity ? now : attachment.activityAt,
+        heartbeatAttemptAt: checkHeartbeat ? now : attachment.heartbeatAttemptAt,
+      });
     }
-    if (!receiverId || !extensionId) return;
+    if (!checkHeartbeat || !receiverId || !extensionId) return;
     const pairCode = await this.ctx.storage.transaction(async (transaction) => {
       const session = await transaction.get<PairSession>(this.sessionKey);
       if (session?.status !== "paired" || session.web.id !== receiverId) return null;
