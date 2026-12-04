@@ -98,7 +98,203 @@ describe('pair creation maintenance', () => {
   });
 });
 
+async function prepareOldRoom(code: string, status: 'pending' | 'expired') {
+  const room = env.PAIR_DO.getByName(`pair:${code}`);
+  const created = await room.fetch('https://pair.internal/create', {
+    method: 'POST', body: JSON.stringify({ code }),
+  });
+  expect(created.status).toBe(200);
+  const { token, attemptId } = await created.json<{ token: string; attemptId: string }>();
+  await runInDurableObject(room, async (_, state) => {
+    const session = await state.storage.get<Record<string, unknown>>('pair-session');
+    await state.storage.put('pair-session', { ...session, status, expiresAt: Date.now() - 25 * 60 * 60 * 1000 });
+    await state.storage.deleteAlarm();
+  });
+  const statusRequest = (attempt?: string, credential = token) => {
+    const headers = new Headers({ authorization: `Bearer ${credential}`, 'x-qr-role': 'web' });
+    if (attempt) headers.set('x-qr-pair-attempt', attempt);
+    return new Request('https://pair.internal/status', { headers });
+  };
+  return { room, attemptId, statusRequest };
+}
+
 describe('handoff Worker integration', () => {
+  it.each([
+    ['RARMTEST', 'pending'],
+    ['RARMEXPD', 'expired'],
+  ] as const)('rearms an old room %s without changing its expired status response', async (code, status) => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom(code, status);
+    await runInDurableObject(room, async (instance, state) => {
+      expect((await instance.fetch(statusRequest(attemptId, 'invalid'))).status).toBe(401);
+      expect((await instance.fetch(statusRequest(crypto.randomUUID()))).status).toBe(409);
+      expect(await state.storage.getAlarm()).toBeNull();
+
+      const result = await instance.fetch(statusRequest(status === 'pending' ? undefined : attemptId));
+      expect(result.status).toBe(200);
+      await expect(result.json()).resolves.toMatchObject({ status: 'expired', attemptId });
+      const scheduled = await state.storage.getAlarm();
+      expect(scheduled).not.toBeNull();
+      expect(await state.storage.get('pair-session')).toMatchObject({ status });
+      const repeated = await instance.fetch(statusRequest(attemptId));
+      expect(repeated.status).toBe(200);
+      expect(await state.storage.getAlarm()).toBe(scheduled);
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toBeUndefined();
+    });
+  });
+
+  it('lets a running alarm reclaim the room without a duplicate reservation', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMFENC', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const enterFence = state.blockConcurrencyWhile.bind(state);
+      const overlap = vi.spyOn(state, 'blockConcurrencyWhile').mockImplementationOnce(async <T>(callback: () => Promise<T>) => {
+        const result = await instance.fetch(statusRequest(attemptId));
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired' });
+        expect(await state.storage.getAlarm()).toBeNull();
+        return enterFence(callback);
+      });
+      const clear = vi.spyOn(state.storage, 'deleteAll');
+      try {
+        await instance.alarm();
+        expect(overlap).toHaveBeenCalledOnce();
+        expect(clear).toHaveBeenCalledOnce();
+        expect(await state.storage.list()).toHaveProperty('size', 0);
+      } finally {
+        overlap.mockRestore();
+        clear.mockRestore();
+      }
+    });
+  });
+
+  it('preserves the replacement and its deadline when status repair races creation', async () => {
+    const code = 'RARMNEXT';
+    const { room, attemptId, statusRequest } = await prepareOldRoom(code, 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const transact = state.storage.transaction.bind(state.storage);
+      let newDeadline: number | null = null;
+      const overlap = vi.spyOn(state.storage, 'transaction').mockImplementationOnce(async <T>(callback: (txn: DurableObjectTransaction) => Promise<T>) => {
+        const replacement = await instance.fetch(new Request('https://pair.internal/create', {
+          method: 'POST', body: JSON.stringify({ code, label: 'Replacement' }),
+        }));
+        expect(replacement.status).toBe(200);
+        newDeadline = await state.storage.getAlarm();
+        return transact(callback);
+      });
+      try {
+        const result = await instance.fetch(statusRequest(attemptId));
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired', attemptId });
+        expect(newDeadline).not.toBeNull();
+        expect(await state.storage.getAlarm()).toBe(newDeadline);
+        expect(await state.storage.get('pair-session')).toMatchObject({ status: 'pending', web: { label: 'Replacement' } });
+      } finally {
+        overlap.mockRestore();
+      }
+    });
+  });
+
+  it('keeps status and leaves the old state intact when scheduling fails', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMFLXX', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const failure = vi.spyOn(state.storage, 'transaction').mockRejectedValueOnce(new Error('fixture storage failure'));
+      try {
+        const result = await instance.fetch(statusRequest(attemptId));
+        expect(result.status).toBe(200);
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired' });
+        expect(await state.storage.getAlarm()).toBeNull();
+        expect(await state.storage.get('pair-session')).toBeDefined();
+      } finally {
+        failure.mockRestore();
+      }
+    });
+  });
+
+  it('preserves an existing alarm and leaves ambiguous historic state alone', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMSAFE', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const deadline = Date.now() + 60_000;
+      await state.storage.setAlarm(deadline);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBe(deadline);
+
+      await state.storage.deleteAlarm();
+      const initial = await state.storage.get<{ web: { confirmed: boolean } }>('pair-session');
+      expect(initial).toBeDefined();
+      const confirmed = { ...initial, web: { ...initial!.web, confirmed: true } };
+      await state.storage.put('pair-session', confirmed);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('pair-session')).toEqual(confirmed);
+
+      // The revocation path retains its retry response while the write is pending.
+      for (const [transition, expectedStatus] of [
+        [{ revokeRequestedAt: Date.now() }, 503],
+        [{ revokeRequestedBy: attemptId }, 200],
+        [{ revokeRetryDelayMs: 1000 }, 200],
+        [{ revokePersisted: false }, 200],
+      ] as const) {
+        const inTransition = { ...initial, ...transition };
+        await state.storage.put('pair-session', inTransition);
+        const status = await instance.fetch(statusRequest(attemptId));
+        expect(status.status).toBe(expectedStatus);
+        if (expectedStatus === 503) {
+          await expect(status.json()).resolves.toEqual({ error: 'pairing_retry_pending' });
+        }
+        expect(await state.storage.getAlarm()).toBeNull();
+        expect(await state.storage.get('pair-session')).toEqual(inTransition);
+      }
+
+      await state.storage.put('pair-session', initial);
+      await state.storage.put('handoff-events', []);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('handoff-events')).toEqual([]);
+    });
+  });
+
+  it('restores the original retention deadline within the grace period', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMGRCX', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const expiresAt = Date.now() - 60_000;
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      await state.storage.put('pair-session', { ...session, expiresAt });
+      const response = await instance.fetch(statusRequest(attemptId));
+      await expect(response.json()).resolves.toMatchObject({ status: 'expired', expiresAt });
+      expect(await state.storage.getAlarm()).toBe(expiresAt + 24 * 60 * 60 * 1000);
+      expect(await state.storage.get('pair-session')).toBeDefined();
+    });
+  });
+
+  it('keeps ordinary retention for a browser-confirmed session without a phone', async () => {
+    const code = 'RARMWEBX';
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    const created = await room.fetch('https://pair.internal/create', {
+      method: 'POST', body: JSON.stringify({ code }),
+    });
+    const { token, attemptId } = await created.json<{ token: string; attemptId: string }>();
+    const confirmed = await room.fetch('https://pair.internal/confirm', {
+      method: 'POST', body: JSON.stringify({ role: 'web', token, attemptId }),
+    });
+    expect(confirmed.status).toBe(200);
+    await runInDurableObject(room, async (instance, state) => {
+      const key = 'pair-session';
+      const session = await state.storage.get<Record<string, unknown>>(key);
+      expect(session).toMatchObject({ status: 'pending', web: { confirmed: true } });
+      expect(session?.mobile).toBeUndefined();
+      const expiresAt = Date.now() - 60_000;
+      await state.storage.put(key, { ...session, expiresAt });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get(key)).toMatchObject({ status: 'expired', web: { confirmed: true } });
+      expect(await state.storage.getAlarm()).toBe(expiresAt + 24 * 60 * 60 * 1000);
+      const expired = await state.storage.get<Record<string, unknown>>(key);
+      await state.storage.put(key, { ...expired, expiresAt: Date.now() - 25 * 60 * 60 * 1000 });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get(key)).toBeUndefined();
+    });
+  });
+
   it('keeps expired status briefly and clears an abandoned session after its retention window', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
     expect(created.status).toBe(200);

@@ -120,6 +120,7 @@ export class PairingRoom extends DurableObject<Env> {
   private readonly eventsKey = "handoff-events";
   private pairingWrite: Promise<PairSession | null> | null = null;
   private revocationWrite: Promise<boolean> | null = null;
+  private activeAlarms = 0;
 
   async fetch(request: Request) {
     const url = new URL(request.url);
@@ -144,6 +145,15 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   async alarm() {
+    this.activeAlarms += 1;
+    try {
+      await this.handleAlarm();
+    } finally {
+      this.activeAlarms -= 1;
+    }
+  }
+
+  private async handleAlarm() {
     const now = Date.now();
     const { session, expired, reclaimable, rateExpired } = await this.ctx.storage.transaction(async (transaction) => {
       const attempts = await transaction.get<number[]>(this.attemptsKey);
@@ -208,6 +218,31 @@ export class PairingRoom extends DurableObject<Env> {
   private isReclaimableSession(session: PairSession | null, now: number): boolean {
     return session?.status === "expired" && !session.mobile && !session.persistingPair
       && session.expiresAt + EXPIRED_PAIR_RETENTION_MS <= now;
+  }
+
+  private historicalRetentionDeadline(session: PairSession | null | undefined, now: number): number | null {
+    if ((session?.status !== "pending" && session?.status !== "expired")
+      || !Number.isSafeInteger(session.expiresAt) || session.expiresAt <= 0 || session.expiresAt > now
+      || session.web?.confirmed !== false || session.mobile || session.persistingPair
+      || session.pairRetryAt !== undefined || session.pairRetryCount !== undefined
+      || session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
+      || session.revokeRetryDelayMs !== undefined || session.revokePersisted !== undefined) return null;
+    return session.status === "pending" ? now : Math.max(now, session.expiresAt + EXPIRED_PAIR_RETENTION_MS);
+  }
+
+  private async rearmHistoricalRetention(authenticatedWeb: SessionReceiver): Promise<void> {
+    // Storage can report no scheduled alarm while the handler is running.
+    if (this.activeAlarms > 0) return;
+    await this.ctx.storage.transaction(async (transaction) => {
+      const current = await transaction.get<PairSession>(this.sessionKey);
+      const deadline = this.historicalRetentionDeadline(current, Date.now());
+      if (deadline === null || current?.web?.id !== authenticatedWeb.id
+        || current.web.tokenHash !== authenticatedWeb.tokenHash) return;
+      if (await transaction.get(this.attemptsKey) !== undefined
+        || await transaction.get(this.eventsKey) !== undefined
+        || await transaction.getAlarm() !== null || this.activeAlarms > 0) return;
+      await transaction.setAlarm(deadline);
+    });
   }
 
   private async reclaimExpiredKey(key: string, isStillExpired: () => Promise<boolean>): Promise<void> {
@@ -435,6 +470,10 @@ export class PairingRoom extends DurableObject<Env> {
     }
     if (session.status === "revoked") {
       return revokedPairStatus(session.code, session.web.id, receiver.id);
+    }
+    if (role === "web" && this.historicalRetentionDeadline(session, Date.now()) !== null) {
+      // A read-only status response remains available if historical repair fails.
+      await this.rearmHistoricalRetention(session.web).catch(() => {});
     }
     const status = session.status === "pending" && !session.persistingPair && session.expiresAt <= Date.now()
       ? "expired" : session.status;
