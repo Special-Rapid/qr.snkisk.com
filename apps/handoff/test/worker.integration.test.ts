@@ -1,8 +1,10 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../src/index';
+import { hashToken } from '../src/protocol';
 
 const connectorDisabled = env.CONNECTOR_RUNTIME_V2 === 'disabled';
+const creationPaused = env.PAIR_CREATION_PAUSED === 'true';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
@@ -29,6 +31,72 @@ beforeEach(async () => {
 async function api(path: string, init: RequestInit = {}) {
   return SELF.fetch(new Request(`https://qr.test${path}`, init));
 }
+
+describe('pair creation maintenance', () => {
+  it.skipIf(creationPaused)('only observes legacy room storage in pause mode', async () => {
+    const room = env.PAIR_DO.getByName('pair:AHJK2345');
+    const response = await room.fetch('https://pair.internal/legacy-pair-storage');
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: 'try_again' });
+  });
+
+  it.skipIf(!creationPaused)('keeps existing claim, confirmation and notification when new pairing is paused', async () => {
+    const code = 'AHJK2345';
+    const path = `/api/v1/pairs/${code}`;
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    const paused = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(paused.status).toBe(503);
+    await expect(paused.json()).resolves.toEqual({ error: 'try_again' });
+    await runInDurableObject(env.PAIR_DO.getByName('rate:unknown'), async (_instance, state) => {
+      expect(await state.storage.list()).toEqual(new Map());
+    });
+    expect((await room.fetch('https://pair.internal/create', {
+      method: 'POST', body: JSON.stringify({ code }),
+    })).status).toBe(503);
+    const storageState = async () => (await room.fetch('https://pair.internal/legacy-pair-storage')).json();
+    await expect(storageState()).resolves.toEqual({ state: 'empty' });
+    expect((await api(`${path}/legacy-pair-storage`)).status).toBe(404);
+
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    await expect(storageState()).resolves.toEqual({ state: 'unknown' });
+    const webToken = 'fixture-web-token-for-prior-room';
+    const cookie = `qr_pair_${code}=${webToken}`;
+    const webId = 'old-web-receiver';
+    const tokenHash = await hashToken(webToken);
+    const priorSession = {
+      code, phrase: 'あお・あさ', expiresAt: Date.now() + 300_000, status: 'pending',
+      web: { id: webId, tokenHash, label: 'Existing browser', confirmed: false },
+    };
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.put('pair-session', { ...priorSession, status: 'expired', expiresAt: Date.now() - 10_000 });
+    });
+    await expect(storageState()).resolves.toEqual({ state: 'retained' });
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.put('pair-session', priorSession);
+    });
+    await expect((await api(`${path}/status`, { headers: { cookie } })).json()).resolves.toMatchObject({
+      status: 'pending', attemptId: webId,
+    });
+    const claim = await api(`${path}/claim`, { method: 'POST', body: '{}' });
+    expect(claim.status).toBe(200);
+    const mobile = await claim.json<{ token: string }>();
+    const web = await api(`${path}/confirm`, {
+      method: 'POST', headers: { cookie }, body: JSON.stringify({ role: 'web' }),
+    });
+    expect(web.status).toBe(200);
+    const confirmation = await api(`${path}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }),
+    });
+    await expect(confirmation.json()).resolves.toMatchObject({ status: 'paired', attemptId: webId });
+    const notification = await api('/api/v1/handoffs', {
+      method: 'POST', headers: { authorization: `Bearer ${mobile.token}` },
+      body: JSON.stringify({ data: 'https://example.com/paused-creation-fixture' }),
+    });
+    expect(notification.status).toBe(202);
+  });
+});
 
 async function prepareOldRoom(code: string, status: 'pending' | 'expired') {
   const room = env.PAIR_DO.getByName(`pair:${code}`);
