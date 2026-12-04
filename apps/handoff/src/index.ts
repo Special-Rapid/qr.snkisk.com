@@ -423,6 +423,9 @@ export class PairingRoom extends DurableObject<Env> {
     if (session.revokeRequestedAt !== undefined && !session.revokePersisted) {
       return json({ error: "pairing_retry_pending" }, 503);
     }
+    if (session.status === "revoked") {
+      return revokedPairStatus(session.code, session.web.id, receiver.id);
+    }
     const status = session.status === "pending" && !session.persistingPair && session.expiresAt <= Date.now()
       ? "expired" : session.status;
     const mobileLabel = session.mobile ? (await this.env.DB.prepare("SELECT label FROM receivers WHERE id = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(session.mobile.id).first<{ label: string }>())?.label ?? session.mobile.label : null;
@@ -979,7 +982,7 @@ export default {
       const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
       const response = await room.fetch(forwarded);
       if (action === "status" && response.ok) {
-        const status = await response.clone().json<{ status: string; attemptId?: string }>();
+        const status = await response.clone().json<{ status: string; attemptId?: string; receiverId?: string }>();
         if (status.status === "revoked") {
           // A previously deployed room can report its local transition before D1 persisted it.
           try {
@@ -987,6 +990,7 @@ export default {
               "SELECT id FROM pairings WHERE id = ? AND web_receiver_id = ? AND revoked_at IS NOT NULL"
             ).bind(code, status.attemptId).first();
             if (!persisted) return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+            return withCors(revokedPairStatus(code, status.attemptId, status.receiverId), request);
           } catch {
             return withCors(json({ error: "pairing_retry_pending" }, 503), request);
           }
@@ -1336,6 +1340,10 @@ async function revokePersistedPair(env: Env, code: string, generation: { webId: 
 }
 
 function pairStub(env: Env, code: string) { return env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${code}`)); }
+
+function revokedPairStatus(code: string, attemptId?: string, receiverId?: string): Response {
+  return json({ status: "revoked", code, attemptId, receiverId });
+}
 function bearerToken(request: Request) { return request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? ""; }
 function json(data: unknown, status = 200) { return Response.json(data, { status, headers: JSON_HEADERS }); }
 function jsonRequest(data: unknown) { return new Request("https://pair.internal", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(data) }); }
