@@ -617,7 +617,14 @@ describe('handoff Worker integration', () => {
     const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
     expect(await revoked.json()).toEqual({ status: 'revoked' });
     const status = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: webCookie! } });
-    await expect(status.json()).resolves.toMatchObject({ status: 'revoked' });
+    expect(status.status).toBe(200);
+    await expect(status.json()).resolves.toEqual({ status: 'revoked', code: web.code, attemptId: web.receiverId, receiverId: web.receiverId });
+    const mobileHeaders = { authorization: `Bearer ${mobile.token}`, 'x-qr-role': 'mobile' };
+    for (const headers of [mobileHeaders, { ...mobileHeaders, 'x-qr-pair-attempt': web.receiverId }]) {
+      const current = await api(`/api/v1/pairs/${web.code}/status`, { headers });
+      expect(current.status).toBe(200);
+      await expect(current.json()).resolves.toEqual({ status: 'revoked', code: web.code, attemptId: web.receiverId, receiverId: mobile.receiverId });
+    }
     const socket = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
     expect(socket.status).toBe(401);
   });
