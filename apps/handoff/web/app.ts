@@ -4,6 +4,8 @@ type Theme = "system" | "light" | "dark";
 type Preferences = { theme: Theme; locale: Locale };
 type CredentialFields = { code?: unknown; token?: unknown; status?: unknown; receiverId?: unknown; phrase?: unknown; expiresAt?: unknown; peerLabel?: unknown; selfConfirmed?: unknown; role?: unknown };
 type PairIdentity = { code: string; receiverId: string; epoch: number };
+type RevocationFeedback = "revokePending" | "revokeUnconfirmed" | "revokeDone";
+type LocalRevocation = { pair: PairIdentity; awaitingResponse: boolean; unpairedEpoch: number | null };
 type EventFields = { id?: unknown; host?: unknown; data?: unknown; createdAt?: unknown; openUrl?: unknown; expiresAt?: unknown };
 type ConnectorFields = { extensionId?: unknown };
 type PendingAck = { attempt: number; expiresAt: number; timer: number };
@@ -11,6 +13,8 @@ type ReceiverState = {
   pairing: boolean; credential: CredentialFields | null | undefined; socket: WebSocket | null; poll: number | null;
   pairingError: string;
   pairEpoch: number;
+  localRevocation: LocalRevocation | null;
+  revocationFeedback: RevocationFeedback | null;
   connectorRequest: number;
   connectorStatusSequence: number;
   appliedConnectorStatusSequence: number;
@@ -39,7 +43,7 @@ const messages = {
     pairCodeEyebrow: "スマホで入力するコード", pairCodeKicker: "スマホで入力してください", pairCodeTitle: "スマホアプリを開いてコードを入力", pairCodeBody: "入力後、この画面に確認フレーズが表示されます。", pairPhraseLabel: "確認フレーズ", pairConfirm: "このPCで確認する", pairRestart: "別のコードを作る", pairWaiting: "スマホアプリでコードを入力してください。", pairClaimed: "がコードを入力しました。確認フレーズを見比べてから確認してください。", pairComplete: "連携が完了しました。", pairExpired: "連携コードの有効期限が切れました。もう一度作成してください。", pairRevoked: "この連携は解除されました。もう一度連携してください。", pairExpiry: "残り {{time}}",
     inboxEyebrow: "PC連携", inboxTitle: "受信箱", inboxBody: "スマホから届いた内容を、ここで確認して開けます。", notificationEnable: "Web通知を有効にする", notificationEnabled: "Web通知は有効です", notificationReady: "このブラウザに届くようになりました。", notificationPreparing: "通知を準備しています…", notificationNeedPair: "先にスマホと連携してください。", notificationUnsupported: "このブラウザはWeb通知に対応していません。", notificationDenied: "通知は許可されませんでした。ブラウザ設定から許可できます。", notificationUnknown: "通知の状態を確認できませんでした。ページを再読み込みしてください。", pushUnavailable: "Web通知はまだ準備中です。管理者が通知設定を完了した後、もう一度試してください。", recentTitle: "最近の受信", connectionChecking: "接続を確認中", connectionNone: "未接続", connectionActive: "接続中 {{count}}台", emptyKicker: "準備完了", emptyTitle: "まだ受信はありません", emptyBody: "スマホでQRコード、バーコード、URL文字列を読み取るとここに届きます。", eventUrl: "リンク", eventText: "文字列", copy: "コピー", copied: "コピーしました", open: "開く",
     devicesEyebrow: "連携先", devicesTitle: "デバイス", devicesBody: "このPCに接続している端末と高速通知を管理します。", thisPcLabel: "このPC", thisBrowser: "このブラウザ", connectedDevices: "接続中のデバイス", noDevices: "連携すると、ここにスマホの名前が表示されます。", mobileConnected: "連携中のスマホ: {{mobile}}。通知と受信箱はこのページでまとめて管理します。", mobileConnector: "連携中のスマホ: {{mobile}}。Chrome拡張もこのPCの高速通知用に接続されています。", fastNotificationKicker: "Chrome拡張", fastNotificationTitle: "高速通知", connectorNone: "Chrome拡張を入れると、このPCへの高速通知に使えます。受信箱は増えません。", connectorFound: "Chrome拡張を検出しました。接続すると、追加の連携コードなしで高速通知を使えます。", connectorConnected: "Chrome拡張が高速通知コネクタとして接続済みです。通知を押すと、URLは直接開き、文字列はこの受信箱を開きます。", connectorConnecting: "Chrome拡張を接続しています…", connectorConnect: "Chrome拡張を接続", connectorDisconnect: "Chrome拡張を解除",
-    settingsEyebrow: "このブラウザ", settingsTitle: "設定", settingsBody: "表示と言語の設定はこの端末だけに保存されます。", appearanceTitle: "外観", appearanceBody: "画面の明るさを選べます。", themeSystem: "システム", themeLight: "ライト", themeDark: "ダーク", languageTitle: "言語", languageBody: "表示する言語を選べます。", notificationTitle: "通知", notificationBody: "Webを閉じていても、スマホからの受信を通知できます。", privacyTitle: "連携とプライバシー", privacyBody: "リンクは自動で開きません。受信内容は未読のまま10分で消えます。", disconnectPc: "このPCとの連携を解除", revokeNone: "解除する連携はありません。", revokeDone: "このPCとの連携を解除しました。", revokeConfirm: "このPCとスマホの連携を解除しますか？",
+    settingsEyebrow: "このブラウザ", settingsTitle: "設定", settingsBody: "表示と言語の設定はこの端末だけに保存されます。", appearanceTitle: "外観", appearanceBody: "画面の明るさを選べます。", themeSystem: "システム", themeLight: "ライト", themeDark: "ダーク", languageTitle: "言語", languageBody: "表示する言語を選べます。", notificationTitle: "通知", notificationBody: "Webを閉じていても、スマホからの受信を通知できます。", privacyTitle: "連携とプライバシー", privacyBody: "リンクは自動で開きません。受信内容は未読のまま10分で消えます。", disconnectPc: "このPCとの連携を解除", revokeNone: "解除する連携はありません。", revokeDone: "このPCとの連携を解除しました。", revokePending: "このPCの受信を停止しました。連携解除を確認しています。", revokeUnconfirmed: "このPCの受信を停止しました。連携解除の完了を確認できませんでした。", revokeConfirm: "このPCとスマホの連携を解除しますか？",
     genericError: "通信に失敗しました。", rateLimited: "試行回数が多すぎます。少し待ってから試してください。", expired: "連携コードの有効期限が切れました。", unauthorized: "連携情報を確認できませんでした。", alreadyClaimed: "このコードは別のスマホで入力済みです。", invalidSubscription: "このブラウザでは通知を登録できませんでした。", linkExpired: "Chrome拡張の接続時間が切れました。もう一度試してください。", connectorFailure: "Chrome拡張を接続できませんでした。拡張を再読み込みしてから、もう一度接続してください。"
   },
   en: {
@@ -48,13 +52,13 @@ const messages = {
     pairCodeEyebrow: "Enter this code on your phone", pairCodeKicker: "Use the phone app", pairCodeTitle: "Open the app and enter the code", pairCodeBody: "A confirmation phrase appears here after the code is entered.", pairPhraseLabel: "Confirmation phrase", pairConfirm: "Confirm on this PC", pairRestart: "Create another code", pairWaiting: "Enter the code in the phone app.", pairClaimed: " entered the code. Compare the confirmation phrase before confirming.", pairComplete: "Linking is complete.", pairExpired: "The link code expired. Create a new one.", pairRevoked: "This link was removed. Link again.", pairExpiry: "{{time}} remaining",
     inboxEyebrow: "PC link", inboxTitle: "Inbox", inboxBody: "Review and open content delivered from your phone.", notificationEnable: "Enable web notifications", notificationEnabled: "Web notifications enabled", notificationReady: "This browser can now receive notifications.", notificationPreparing: "Preparing notifications…", notificationNeedPair: "Link a phone first.", notificationUnsupported: "This browser does not support web notifications.", notificationDenied: "Notifications were not allowed. You can allow them in your browser settings.", notificationUnknown: "Could not check notification status. Reload this page.", pushUnavailable: "Web notifications are not ready yet. Ask the administrator to finish notification setup, then try again.", recentTitle: "Recent deliveries", connectionChecking: "Checking connection", connectionNone: "Not connected", connectionActive: "{{count}} connected", emptyKicker: "Ready", emptyTitle: "Nothing received yet", emptyBody: "QR codes, barcodes, and URL text scanned on the phone arrive here.", eventUrl: "Link", eventText: "Text", copy: "Copy", copied: "Copied", open: "Open",
     devicesEyebrow: "Connections", devicesTitle: "Devices", devicesBody: "Manage devices linked to this PC and fast notifications.", thisPcLabel: "This PC", thisBrowser: "This browser", connectedDevices: "Connected devices", noDevices: "A linked phone will appear here.", mobileConnected: "Linked phone: {{mobile}}. Manage notifications and the inbox on this page.", mobileConnector: "Linked phone: {{mobile}}. Chrome extension fast notifications are also connected.", fastNotificationKicker: "Chrome extension", fastNotificationTitle: "Fast notifications", connectorNone: "Install the Chrome extension to use fast notifications on this PC. It does not create another inbox.", connectorFound: "Chrome extension found. Connect it to use fast notifications without another link code.", connectorConnected: "The Chrome extension is connected for fast notifications. URLs open directly; text opens this inbox.", connectorConnecting: "Connecting the Chrome extension…", connectorConnect: "Connect Chrome extension", connectorDisconnect: "Disconnect Chrome extension",
-    settingsEyebrow: "This browser", settingsTitle: "Settings", settingsBody: "Appearance and language are saved only in this browser.", appearanceTitle: "Appearance", appearanceBody: "Choose how the interface looks.", themeSystem: "System", themeLight: "Light", themeDark: "Dark", languageTitle: "Language", languageBody: "Choose the interface language.", notificationTitle: "Notifications", notificationBody: "Get notified even when this web page is closed.", privacyTitle: "Link and privacy", privacyBody: "Links never open automatically. Unread content expires after ten minutes.", disconnectPc: "Disconnect this PC", revokeNone: "There is no link to remove.", revokeDone: "This PC was disconnected.", revokeConfirm: "Disconnect this PC and phone?",
+    settingsEyebrow: "This browser", settingsTitle: "Settings", settingsBody: "Appearance and language are saved only in this browser.", appearanceTitle: "Appearance", appearanceBody: "Choose how the interface looks.", themeSystem: "System", themeLight: "Light", themeDark: "Dark", languageTitle: "Language", languageBody: "Choose the interface language.", notificationTitle: "Notifications", notificationBody: "Get notified even when this web page is closed.", privacyTitle: "Link and privacy", privacyBody: "Links never open automatically. Unread content expires after ten minutes.", disconnectPc: "Disconnect this PC", revokeNone: "There is no link to remove.", revokeDone: "This PC was disconnected.", revokePending: "This PC has stopped receiving. Checking whether disconnection is complete.", revokeUnconfirmed: "This PC has stopped receiving. We could not confirm that disconnection completed.", revokeConfirm: "Disconnect this PC and phone?",
     genericError: "Could not connect.", rateLimited: "Too many attempts. Wait a moment and try again.", expired: "The link code expired.", unauthorized: "Could not verify link information.", alreadyClaimed: "Another phone has already entered this code.", invalidSubscription: "Could not register notifications in this browser.", linkExpired: "The Chrome extension connection expired. Connect it again.", connectorFailure: "Could not connect the Chrome extension. Reload the extension and try again."
   }
 };
 
 const state: ReceiverState = {
-  pairing: false, pairingError: "", pairEpoch: 0, credential: loadCredential() as ReceiverState["credential"], socket: null, poll: null, events: new Map(),
+  pairing: false, pairingError: "", pairEpoch: 0, localRevocation: null, revocationFeedback: null, credential: loadCredential() as ReceiverState["credential"], socket: null, poll: null, events: new Map(),
   connectorRequest: 0, connectorStatusSequence: 0, appliedConnectorStatusSequence: 0, extensionId: null, connector: null, connectorError: "", pendingAcks: new Map(),
   preferences: loadPreferences(), activeView: "inbox", notification: { enabled: false, statusKey: "", status: "", isError: false, supported: true }
 };
@@ -109,7 +113,10 @@ function applyPreferences() {
     button.setAttribute("aria-pressed", String(selected));
   });
   $("#this-pc-name").textContent = t("thisBrowser");
-  if (state.credential?.status === "paired") { renderInbox(); renderConnector(); } else if (state.credential) renderPairing(); else renderUnpaired();
+  if (state.credential?.status === "paired") { renderInbox(); renderConnector(); }
+  else if (state.credential) renderPairing();
+  else if (state.revocationFeedback) renderRevocationFeedback(state.revocationFeedback);
+  else setUnpairedFeedback(t("setupBody"));
   renderPairingPending();
   renderNotificationControls();
   state.events.forEach((event) => refreshEventCopy(event));
@@ -132,8 +139,13 @@ function renderPairingPending() {
 
 async function startPairing() {
   if (state.pairing) return;
-  const retry = document.querySelector<HTMLButtonElement>("#restart-pairing");
-  const hadRetryFocus = document.activeElement === retry;
+  const action = state.credential ? $("#restart-pairing") : $("#start-pairing");
+  const hadActionFocus = document.activeElement === action;
+  let failed = false;
+  if (state.revocationFeedback) {
+    state.revocationFeedback = null;
+    setUnpairedFeedback(t("setupBody"));
+  }
   state.pairing = true;
   state.pairingError = "";
   renderPairingPending();
@@ -147,7 +159,8 @@ async function startPairing() {
     state.credential = replacement;
     renderPairing();
   } catch (error) {
-    if (!state.credential) renderUnpaired(messageFor(error), true, true);
+    failed = true;
+    if (!state.credential) setUnpairedFeedback(messageFor(error), true);
     else {
       state.pairingError = messageFor(error);
       setPairStatus(state.pairingError, true);
@@ -155,7 +168,7 @@ async function startPairing() {
   } finally {
     state.pairing = false;
     renderPairingPending();
-    if (hadRetryFocus && state.pairingError && document.activeElement === document.body && !retry?.hidden) retry?.focus();
+    if (hadActionFocus && failed && document.activeElement === document.body && !action.hidden) action.focus();
   }
   await refreshPairing();
 }
@@ -175,6 +188,10 @@ async function refreshPairing() {
       if (pending.status !== "paired") return renderUnpaired(t("pairExpired"), true, true);
       return setPairStatus(t("unauthorized"), true);
     }
+    if (detail.status === "revoked") {
+      observeRevocation(t("pairRevoked"), pending.status !== "paired");
+      return;
+    }
     const credential = {
       ...pending, status: detail.status, phrase: detail.phrase, expiresAt: detail.expiresAt,
       peerLabel: detail.peerLabel, selfConfirmed: detail.selfConfirmed,
@@ -189,7 +206,6 @@ async function refreshPairing() {
       return;
     }
     if (detail.status === "expired") return renderUnpaired(t("pairExpired"), true, pending.status !== "paired");
-    if (detail.status === "revoked") return renderUnpaired(t("pairRevoked"), true, pending.status !== "paired");
     renderPairing();
     schedulePairRefresh();
   } catch (error) { handlePairAttemptError(pending, error); }
@@ -269,7 +285,7 @@ function openSocket(pair = activePair()) {
       $("#confirm-web").disabled = false;
     }
     if (data.type === "paired") void refreshPairing();
-    if (data.type === "revoked") renderUnpaired(`${data.by} ${t("pairRevoked")}`, true);
+    if (data.type === "revoked") observeRevocation(`${data.by} ${t("pairRevoked")}`);
   });
   socket.addEventListener("open", () => { if (ownsSocket()) void loadEvents(pair); });
   socket.addEventListener("close", () => {
@@ -289,6 +305,8 @@ function closeConnection() {
 
 function resetPairContext() {
   state.pairEpoch += 1;
+  state.localRevocation = null;
+  state.revocationFeedback = null;
   for (const pending of state.pendingAcks.values()) window.clearTimeout(pending.timer);
   state.pendingAcks.clear();
   state.events.clear();
@@ -316,8 +334,7 @@ function renderUnpaired(message = "", isError = false, retainSavedLink = false) 
   $("#pairing-panel").hidden = true;
   $("#inbox-panel").hidden = true;
   $("#connector-panel").hidden = true;
-  $("#inbox-description").textContent = message || t("setupBody");
-  $("#inbox-description").classList.toggle("is-error", isError);
+  setUnpairedFeedback(message || t("setupBody"), isError);
   renderDeviceSummary();
   renderNotificationControls();
   if (focusSetup) $("#start-pairing").focus();
@@ -612,16 +629,53 @@ async function disconnectExtension() {
 }
 async function revokePair() {
   const pair = activePair();
-  if (!pair) return renderUnpaired(t("revokeNone"), true);
-  if (!window.confirm(t("revokeConfirm"))) return;
-  try {
-    await api(pairPath(pair.code, "revoke"), { method: "POST", body: {} });
-    if (!isActivePair(pair)) return;
-    renderUnpaired(t("revokeDone"));
+  if (!pair && state.revocationFeedback) {
     showView("inbox");
+    $("#start-pairing").focus();
+    return;
+  }
+  if (!pair) return renderUnpaired(t("revokeNone"), true);
+  if (state.localRevocation?.awaitingResponse) return;
+  if (!window.confirm(t("revokeConfirm"))) return;
+  const request: LocalRevocation = { pair, awaitingResponse: true, unpairedEpoch: null };
+  state.localRevocation = request;
+  const ownsFeedback = () => request.unpairedEpoch === state.pairEpoch && state.revocationFeedback === "revokePending";
+  try {
+    const result = await api(pairPath(pair.code, "revoke"), { method: "POST", body: {} }) as { status?: unknown } | null;
+    if (result?.status !== "revoked") throw new Error(t("genericError"));
+    if (isActivePair(pair)) showRevocation("revokeDone");
+    else if (ownsFeedback()) renderRevocationFeedback("revokeDone");
   } catch (error) {
     if (isActivePair(pair)) setNotificationStatus(messageFor(error), true);
+    else if (ownsFeedback()) renderRevocationFeedback("revokeUnconfirmed");
+  } finally {
+    request.awaitingResponse = false;
   }
+}
+
+function observeRevocation(message: string, retainSavedLink = false) {
+  const request = state.localRevocation;
+  if (!request || !isActivePair(request.pair)) return renderUnpaired(message, true, retainSavedLink);
+  showRevocation(request.awaitingResponse ? "revokePending" : "revokeUnconfirmed");
+  request.unpairedEpoch = state.pairEpoch;
+}
+
+function showRevocation(feedback: RevocationFeedback) {
+  renderUnpaired(t(feedback), feedback === "revokeUnconfirmed");
+  state.revocationFeedback = feedback;
+  showView("inbox");
+  $("#start-pairing").focus();
+}
+
+function renderRevocationFeedback(feedback: RevocationFeedback) {
+  state.revocationFeedback = feedback;
+  setUnpairedFeedback(t(feedback), feedback === "revokeUnconfirmed");
+}
+
+function setUnpairedFeedback(message: string, isError = false) {
+  const feedback = $("#inbox-description");
+  feedback.textContent = message;
+  feedback.classList.toggle("is-error", isError);
 }
 
 function setPairStatus(message: string, isError = false) { const target = $("#pair-status"); target.textContent = message; target.classList.toggle("is-error", isError); }
