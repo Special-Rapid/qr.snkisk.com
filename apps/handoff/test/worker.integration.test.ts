@@ -743,12 +743,77 @@ describe('handoff Worker integration', () => {
     const health = await api(`/api/v1/pairs/${web.code}/connector-health?connector=${connector.connector.id}`, { headers: { authorization: `Bearer ${connector.connector.token}` } });
     expect(health.status).toBe(200);
     await expect(health.json()).resolves.toEqual({ status: 'active' });
-    const connectorSocket = await api(`/api/v1/pairs/${web.code}/connector-ws?connector=${connector.connector.id}`, { headers: { upgrade: 'websocket', 'sec-websocket-protocol': `qr-scan.${connector.connector.token}` } });
+    const connect = (linked = connector.connector) => api(`/api/v1/pairs/${web.code}/connector-ws?connector=${linked.id}`, { headers: { upgrade: 'websocket', 'sec-websocket-protocol': `qr-scan.${linked.token}` } });
+    const connectorSocket = await connect();
     expect(connectorSocket.status).toBe(101);
+    const activeSocket = connectorSocket.webSocket!;
+    activeSocket.accept();
+    const overlap = await connect();
+    expect(overlap.status).toBe(101);
+    overlap.webSocket!.accept();
+    expect((await connect()).status).toBe(409);
+
+    const connectorId = connector.connector.id;
+    await env.DB.prepare('UPDATE receiver_connectors SET last_seen_at = 0 WHERE id = ?').bind(connectorId).run();
+    const lastSeen = async () => (await env.DB.prepare('SELECT last_seen_at FROM receiver_connectors WHERE id = ?').bind(connectorId).first<number>('last_seen_at'))!;
+    activeSocket.send('ping');
+    await expect.poll(lastSeen).toBeGreaterThan(0);
+    const firstHeartbeat = await lastSeen();
+    const room = env.PAIR_DO.getByName(`pair:${web.code}`);
+    await runInDurableObject(room, async (instance, state) => {
+      const sockets = state.getWebSockets('connector');
+      expect(sockets).toHaveLength(2);
+      const overlapSocket = sockets[1];
+      const transactions = vi.spyOn(state.storage, 'transaction');
+      try {
+        await Promise.all([
+          instance.webSocketMessage(overlapSocket, 'ping'),
+          instance.webSocketMessage(overlapSocket, 'ping'),
+        ]);
+        expect(transactions).toHaveBeenCalledTimes(1);
+        const attachment = overlapSocket.deserializeAttachment() as { heartbeatAttemptAt: number };
+        overlapSocket.serializeAttachment({ ...attachment, heartbeatAttemptAt: Date.now() - 20_000 });
+        await instance.webSocketMessage(overlapSocket, 'ping');
+        expect(transactions).toHaveBeenCalledTimes(2);
+      } finally {
+        transactions.mockRestore();
+      }
+      const attachment = overlapSocket.deserializeAttachment() as { activityAt: number };
+      overlapSocket.serializeAttachment({ ...attachment, activityAt: Date.now() - 160_000 });
+    });
+    expect(await lastSeen()).toBe(firstHeartbeat);
+
+    // A room can have several registered connector IDs in legacy mode.
+    await runInDurableObject(room, async (instance, state) => {
+      const stored = await state.storage.get<Record<string, unknown>>('pair-session');
+      const sockets = state.getWebSockets('connector');
+      const at = Date.now();
+      const priorWrites = Array.from({ length: 4 }, (_, id) => ({ extensionId: `fixture-${id}`, at }));
+      await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: priorWrites });
+      const attachment = sockets[0].deserializeAttachment() as { heartbeatAttemptAt?: number };
+      sockets[0].serializeAttachment({ ...attachment, heartbeatAttemptAt: at - 20_000 });
+      await instance.webSocketMessage(sockets[0], 'ping');
+      expect(await state.storage.get('pair-session')).toMatchObject({ connectorHeartbeatWrites: priorWrites });
+      await state.storage.put('pair-session', {
+        ...stored,
+        connectorHeartbeatWrites: priorWrites.map((entry) => ({ ...entry, at: at - 61_000 })),
+      });
+    });
+    expect(await lastSeen()).toBe(firstHeartbeat);
+    const resumed = await connect();
+    expect(resumed.status).toBe(101);
+    resumed.webSocket!.accept();
+    resumed.webSocket!.send('ping');
+    await expect.poll(lastSeen).toBeGreaterThan(firstHeartbeat);
+    const deliveredEvent = new Promise<string>((resolve) => activeSocket.addEventListener('message', ({ data }) => {
+      const payload = JSON.parse(data as string) as { type: string; eventId: string };
+      if (payload.type === 'handoff') resolve(payload.eventId);
+    }));
 
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'https://example.com/connector-event' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
     const handoff = await sent.json<{ handoffs: Array<{ eventId: string }> }>();
+    await expect(deliveredEvent).resolves.toBe(handoff.handoffs[0].eventId);
     const connectorEvents = await api(`/api/v1/pairs/${web.code}/connector-events?connector=${connector.connector.id}`, { headers: { authorization: `Bearer ${connector.connector.token}` } });
     const { events } = await connectorEvents.json<{ events: Array<{ id: string; data: string }> }>();
     const handoffEvent = events.find((event) => event.data === 'https://example.com/connector-event');
@@ -762,6 +827,139 @@ describe('handoff Worker integration', () => {
     const connectorReceipt = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(connectorReceipt.json()).resolves.toMatchObject({ total: 1, acknowledged: 1 });
 
+    const beforeRevocation = await lastSeen();
+    await env.DB.prepare('UPDATE pairings SET revoked_at = ? WHERE id = ?').bind(Date.now(), web.code).run();
+    try {
+      await runInDurableObject(room, async (instance, state) => {
+        const stored = await state.storage.get<Record<string, unknown>>('pair-session');
+        await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: [] });
+        const live = state.getWebSockets('connector').find((socket) => socket.readyState === WebSocket.OPEN)!;
+        const attachment = live.deserializeAttachment() as { heartbeatAttemptAt?: number };
+        live.serializeAttachment({ ...attachment, heartbeatAttemptAt: Date.now() - 20_000 });
+        await instance.webSocketMessage(live, 'ping');
+      });
+      expect(await lastSeen()).toBe(beforeRevocation);
+    } finally {
+      await env.DB.prepare('UPDATE pairings SET revoked_at = NULL WHERE id = ?').bind(web.code).run();
+    }
+
+    async function claimConnector(id: string, endpoint: string) {
+      const link = await createLink(id, direct ? 'chrome-runtime' : undefined);
+      expect(link.status).toBe(200);
+      const { token } = await link.json<{ token: string }>();
+      const result = await api('/api/v1/connector-links/claim', {
+        method: 'POST',
+        body: JSON.stringify({ token, extensionId: id, subscription: { endpoint, keys: { p256dh: 'key', auth: 'auth' } } }),
+        headers: { 'content-type': 'application/json', origin: `chrome-extension://${id}` },
+      });
+      expect(result.status).toBe(201);
+      const { connector } = await result.json<{ connector: { id: string; token: string; code: string } }>();
+      return connector;
+    }
+    async function linkConnector(id: string, endpoint: string) {
+      const connector = await claimConnector(id, endpoint);
+      const response = await connect(connector);
+      expect(response.status).toBe(101);
+      response.webSocket!.accept();
+      return { id: connector.id, socket: response.webSocket! };
+    }
+    const legacyPeer = direct ? null : await linkConnector('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'https://fcm.googleapis.com/fcm/send/other');
+    const oldOverlap = await connect();
+    expect(oldOverlap.status).toBe(101);
+    oldOverlap.webSocket!.accept();
+    const replacement = await claimConnector(extensionId, 'https://fcm.googleapis.com/fcm/send/replacement');
+    await runInDurableObject(room, async (instance, state) => {
+      const inherited = state.getWebSockets('connector').filter((socket) => socket.readyState === WebSocket.OPEN
+        && (socket.deserializeAttachment() as { connectorId: string }).connectorId === connectorId);
+      expect(inherited).toHaveLength(2);
+      for (const socket of inherited) socket.serializeAttachment({ role: 'connector', connectorId });
+
+      const membership = instance as unknown as { getActiveConnectorSockets: (receiverId: string, sockets?: WebSocket[]) => Promise<WebSocket[]> };
+      const unavailable = vi.spyOn(membership, 'getActiveConnectorSockets').mockRejectedValueOnce(new Error('Fixture D1 temporarily unavailable'));
+      try {
+        const response = await instance.fetch(new Request('https://room.test/connector-ws', {
+          headers: {
+            upgrade: 'websocket',
+            'x-qr-connector-id': replacement.id,
+            'x-qr-connector-token': replacement.token,
+            'sec-websocket-protocol': `qr-scan.${replacement.token}`,
+          },
+        }));
+        expect(response.status).toBe(503);
+        await expect(response.json()).resolves.toEqual({ error: 'connector_temporarily_unavailable' });
+        expect(unavailable).toHaveBeenCalled();
+        expect(inherited.every((socket) => socket.readyState === WebSocket.OPEN)).toBe(true);
+        expect(state.getWebSockets('connector').some((socket) =>
+          (socket.deserializeAttachment() as { connectorId: string }).connectorId === replacement.id)).toBe(false);
+      } finally {
+        unavailable.mockRestore();
+      }
+    });
+    const recovered = await connect(replacement);
+    expect(recovered.status).toBe(101);
+    recovered.webSocket!.accept();
+    await runInDurableObject(room, async (_, state) => {
+      const openIds = state.getWebSockets('connector').filter((socket) => socket.readyState === WebSocket.OPEN)
+        .map((socket) => (socket.deserializeAttachment() as { connectorId: string }).connectorId);
+      expect(openIds).not.toContain(connectorId);
+      expect(openIds).toContain(replacement.id);
+      if (legacyPeer) expect(openIds).toContain(legacyPeer.id);
+    });
+
+    if (legacyPeer) {
+      const legacy = [legacyPeer];
+      for (const suffix of 'bcdefghi') {
+        legacy.push(await linkConnector(suffix.repeat(32), `https://fcm.googleapis.com/fcm/send/legacy-${suffix}`));
+      }
+      const newest = legacy.at(-1)!;
+      await runInDurableObject(room, async (instance, state) => {
+        const stored = await state.storage.get<Record<string, unknown>>('pair-session');
+        const at = Date.now();
+        const priorWrites = Array.from({ length: 4 }, (_, id) => ({ extensionId: `fixture-${id}`, at }));
+        await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: priorWrites });
+        const live = state.getWebSockets('connector').find((socket) => socket.readyState === WebSocket.OPEN
+          && (socket.deserializeAttachment() as { connectorId?: string })?.connectorId === newest.id)!;
+        const attachment = live.deserializeAttachment() as { activityAt: number };
+        live.serializeAttachment({ ...attachment, activityAt: at - 160_000 });
+        await instance.webSocketMessage(live, 'ping');
+        expect((live.deserializeAttachment() as { activityAt: number }).activityAt).toBeGreaterThanOrEqual(at);
+        expect(await state.storage.get('pair-session')).toMatchObject({ connectorHeartbeatWrites: priorWrites });
+      });
+      const deliveries = [...legacy.map(({ socket }) => socket), recovered.webSocket!].map((socket) => new Promise<string>((resolve) => {
+        socket.addEventListener('message', ({ data }) => {
+          const payload = JSON.parse(data as string) as { type: string; eventId: string };
+          if (payload.type === 'handoff') resolve(payload.eventId);
+        });
+      }));
+      const result = await api('/api/v1/handoffs', {
+        method: 'POST', body: JSON.stringify({ data: 'https://example.com/legacy-connectors' }),
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` },
+      });
+      expect(result.status).toBe(202);
+      const { handoffs } = await result.json<{ handoffs: Array<{ eventId: string }> }>();
+      await expect(Promise.all(deliveries)).resolves.toEqual(Array(deliveries.length).fill(handoffs[0].eventId));
+    }
+
+    await runInDurableObject(room, async (instance, state) => {
+      for (const socket of state.getWebSockets('connector')) {
+        if (socket.readyState !== WebSocket.OPEN) continue;
+        const attachment = socket.deserializeAttachment() as { activityAt: number };
+        socket.serializeAttachment({ ...attachment, activityAt: Date.now() - 160_000 });
+      }
+      const roomDelivery = instance as unknown as { dispatchHandoffPush: (...args: unknown[]) => Promise<void> };
+      const push = vi.spyOn(roomDelivery, 'dispatchHandoffPush').mockResolvedValue(undefined);
+      try {
+        const sent = await instance.fetch(new Request('https://pair.internal/handoffs', {
+          method: 'POST',
+          body: JSON.stringify({ senderId: mobile.receiverId, data: 'https://example.com/offline-connector' }),
+        }));
+        expect(sent.status).toBe(201);
+        expect(push).toHaveBeenCalledOnce();
+      } finally {
+        push.mockRestore();
+      }
+    });
+
     const oldLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
     const pending = await oldLink.json<{ token: string }>();
     const disconnected = await api(`/api/v1/pairs/${web.code}/connector-disconnect`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
@@ -769,7 +967,13 @@ describe('handoff Worker integration', () => {
     const rejectedAfterDisconnect = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: pending.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(rejectedAfterDisconnect.status).toBe(410);
     const afterDisconnect = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
-    await expect(afterDisconnect.json()).resolves.toEqual({ connector: null });
+    if (legacyPeer) {
+      const status = await afterDisconnect.json<{ connector: { id: string } | null }>();
+      expect(status.connector).not.toBeNull();
+      expect(status.connector?.id).not.toBe(replacement.id);
+    } else {
+      await expect(afterDisconnect.json()).resolves.toEqual({ connector: null });
+    }
 
     const freshLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
     const next = await freshLink.json<{ token: string }>();
