@@ -276,6 +276,62 @@ describe('handoff Worker integration', () => {
     await expect(status.json()).resolves.toMatchObject({ status: 'expired' });
   });
 
+  it('keeps a newly accepted request and alarm when an earlier rate window is reclaimed', async () => {
+    const limiter = env.PAIR_DO.getByName('rate:fixture-replacement-window');
+    await runInDurableObject(limiter, async (instance, state) => {
+      await state.storage.put('attempts', [Date.now() - 60_001]);
+      const enterFence = state.blockConcurrencyWhile.bind(state);
+      const interleave = vi.spyOn(state, 'blockConcurrencyWhile').mockImplementationOnce(async <T>(callback: () => Promise<T>) => {
+        const response = await instance.fetch(new Request('https://pair.internal/rate', { method: 'POST' }));
+        expect(response.status).toBe(200);
+        return enterFence(callback);
+      });
+
+      try {
+        await instance.alarm();
+        expect(interleave).toHaveBeenCalledTimes(1);
+        const attempts = await state.storage.get<number[]>('attempts');
+        expect(attempts).toHaveLength(1);
+        expect(await state.storage.getAlarm()).toBe(attempts![0]! + 60_000);
+      } finally {
+        interleave.mockRestore();
+      }
+    });
+  });
+
+  it('retries full reclamation of an expired rate window after a storage failure', async () => {
+    const limiter = env.PAIR_DO.getByName('rate:fixture-retry-clear');
+    await runInDurableObject(limiter, async (instance, state) => {
+      const attempts = [Date.now() - 60_001];
+      await state.storage.put('attempts', attempts);
+      const deleteAll = vi.spyOn(state.storage, 'deleteAll').mockRejectedValueOnce(new Error('fixture rate clear failed'));
+
+      try {
+        await expect(instance.alarm()).rejects.toThrow('fixture rate clear failed');
+        expect(await state.storage.get('attempts')).toEqual(attempts);
+        await instance.alarm();
+        expect(deleteAll).toHaveBeenCalledTimes(2);
+        expect(await state.storage.list()).toHaveProperty('size', 0);
+      } finally {
+        deleteAll.mockRestore();
+      }
+    });
+  });
+
+  it('keeps other storage and alarms while deleting an expired rate key', async () => {
+    const limiter = env.PAIR_DO.getByName('rate:fixture-independent-state');
+    await runInDurableObject(limiter, async (instance, state) => {
+      const nextAlarm = Date.now() + 120_000;
+      await state.storage.put('attempts', [Date.now() - 60_001]);
+      await state.storage.put('independent-state', 'keep');
+      await state.storage.setAlarm(nextAlarm);
+      await instance.alarm();
+      expect(await state.storage.get('attempts')).toBeUndefined();
+      expect(await state.storage.get('independent-state')).toBe('keep');
+      expect(await state.storage.getAlarm()).toBe(nextAlarm);
+    });
+  });
+
   it('expires stored rate-limit attempts without removing an active window', async () => {
     const limiter = env.PAIR_DO.getByName('rate:fixture-idle-window');
     const now = Date.now();
