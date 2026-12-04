@@ -690,6 +690,107 @@ describe('handoff Worker integration', () => {
     expect(socket.status).toBe(401);
   });
 
+  it('finishes a mobile revocation from the durable alarm after a temporary database failure', async () => {
+    const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    const web = await created.json<{ code: string; receiverId: string }>();
+    const cookie = created.headers.get('set-cookie')!;
+    const claimed = await api(`/api/v1/pairs/${web.code}/claim`, { method: 'POST', body: '{}' });
+    const mobile = await claimed.json<{ token: string; receiverId: string }>();
+    const confirm = `/api/v1/pairs/${web.code}/confirm`;
+    await api(confirm, { method: 'POST', body: '{}', headers: { cookie } });
+    await expect((await api(confirm, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token })
+    })).json()).resolves.toMatchObject({ status: 'paired' });
+
+    const room = env.PAIR_DO.getByName(`pair:${web.code}`);
+    const revoke = () => api(`/api/v1/pairs/${web.code}/revoke`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token })
+    });
+    await env.DB.prepare(`CREATE TRIGGER fixture_revoke_failure BEFORE UPDATE OF revoked_at ON pairings
+      BEGIN SELECT RAISE(ABORT, 'temporary fixture failure'); END`).run();
+    let requestedAt: number | undefined;
+    try {
+      const response = await revoke();
+      expect(response.status).toBe(503);
+      expect(response.headers.get('x-qr-internal-revoke-persisted')).toBeNull();
+      expect((await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie } })).status).toBe(503);
+      expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id = ?').bind(web.code).first())
+        .toEqual({ revoked_at: null });
+      await runInDurableObject(room, async (_instance, state) => {
+        const session = await state.storage.get<{ status: string; revokeRequestedAt: number }>('pair-session');
+        expect(session?.status).toBe('revoked');
+        requestedAt = session?.revokeRequestedAt;
+        expect(requestedAt).toBeTypeOf('number');
+        expect(await state.storage.getAlarm()).not.toBeNull();
+      });
+      expect(await runDurableObjectAlarm(room)).toBe(true);
+      await runInDurableObject(room, async (_instance, state) => {
+        const session = await state.storage.get<{ revokeRetryDelayMs: number }>('pair-session');
+        expect(session?.revokeRetryDelayMs).toBe(10_000);
+        expect(await state.storage.getAlarm()).not.toBeNull();
+      });
+    } finally {
+      await env.DB.prepare('DROP TRIGGER fixture_revoke_failure').run();
+    }
+
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id = ?').bind(web.code).first())
+      .toEqual({ revoked_at: requestedAt });
+    expect(await env.DB.prepare('SELECT revoked_at FROM receivers WHERE id = ?').bind(mobile.receiverId).first())
+      .toEqual({ revoked_at: null });
+    const replay = await revoke();
+    expect(replay.status).toBe(200);
+    expect(replay.headers.get('x-qr-internal-revoke-persisted')).toBeNull();
+    await expect(replay.json()).resolves.toEqual({ status: 'revoked' });
+    expect(await runDurableObjectAlarm(room)).toBe(false);
+
+    // Resume from the durable state left if D1 committed before the room saved its acknowledgement.
+    await runInDurableObject(room, async (_instance, state) => {
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      expect(session?.revokePersisted).toBe(true);
+      await state.storage.put('pair-session', {
+        ...session, revokePersisted: false, revokeRequestedAt: requestedAt, revokeRequestedBy: 'mobile',
+      });
+      await state.storage.setAlarm(Date.now() + 5_000);
+    });
+    expect(await runDurableObjectAlarm(room)).toBe(true);
+    expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id = ?').bind(web.code).first())
+      .toEqual({ revoked_at: requestedAt });
+    expect(await runDurableObjectAlarm(room)).toBe(false);
+
+    const legacy = (generation: string, action: 'status' | 'revoke') => worker.fetch(new Request(
+      `https://qr.test/api/v1/pairs/${web.code}/${action}`, action === 'status'
+        ? { headers: { cookie } } : { method: 'POST', headers: { cookie }, body: '{}' }
+    ), {
+      ...env,
+      PAIR_DO: {
+        idFromName: env.PAIR_DO.idFromName.bind(env.PAIR_DO),
+        get: () => ({
+          fetch: async (input: string | Request) => {
+            const url = new URL(typeof input === 'string' ? input : input.url);
+            return url.pathname === '/status'
+              ? Response.json({ status: 'revoked', attemptId: generation, receiverId: generation })
+              : Response.json({ status: 'revoked' });
+          },
+        }),
+      },
+    } as unknown as Parameters<typeof worker.fetch>[1]);
+    const unconfirmed = await legacy('different-generation', 'revoke');
+    expect(unconfirmed.status).toBe(503);
+    expect(unconfirmed.headers.get('set-cookie')).toBeNull();
+    const unconfirmedStatus = await legacy('different-generation', 'status');
+    expect(unconfirmedStatus.status).toBe(503);
+    await expect(unconfirmedStatus.json()).resolves.toEqual({ error: 'pairing_retry_pending' });
+    const confirmed = await legacy(web.receiverId, 'revoke');
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.headers.get('set-cookie')).toContain('Max-Age=0');
+    const confirmedStatus = await legacy(web.receiverId, 'status');
+    expect(confirmedStatus.status).toBe(200);
+    await expect(confirmedStatus.json()).resolves.toMatchObject({ status: 'revoked', attemptId: web.receiverId });
+    expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id = ?').bind(web.code).first())
+      .toEqual({ revoked_at: requestedAt });
+  });
+
   it('does not claim delivery when one active pairing cannot accept the handoff', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ label: 'Web' }), headers: { 'content-type': 'application/json' } });
     const web = await created.json<{ code: string }>();
