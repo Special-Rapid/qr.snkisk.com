@@ -732,9 +732,23 @@ describe('handoff Worker integration', () => {
     await runInDurableObject(room, async (instance, state) => {
       const sockets = state.getWebSockets('connector');
       expect(sockets).toHaveLength(2);
-      await instance.webSocketMessage(sockets[1], 'ping');
-      const attachment = sockets[1].deserializeAttachment() as { activityAt: number };
-      sockets[1].serializeAttachment({ ...attachment, activityAt: Date.now() - 160_000 });
+      const overlapSocket = sockets[1];
+      const transactions = vi.spyOn(state.storage, 'transaction');
+      try {
+        await Promise.all([
+          instance.webSocketMessage(overlapSocket, 'ping'),
+          instance.webSocketMessage(overlapSocket, 'ping'),
+        ]);
+        expect(transactions).toHaveBeenCalledTimes(1);
+        const attachment = overlapSocket.deserializeAttachment() as { heartbeatAttemptAt: number };
+        overlapSocket.serializeAttachment({ ...attachment, heartbeatAttemptAt: Date.now() - 20_000 });
+        await instance.webSocketMessage(overlapSocket, 'ping');
+        expect(transactions).toHaveBeenCalledTimes(2);
+      } finally {
+        transactions.mockRestore();
+      }
+      const attachment = overlapSocket.deserializeAttachment() as { activityAt: number };
+      overlapSocket.serializeAttachment({ ...attachment, activityAt: Date.now() - 160_000 });
     });
     expect(await lastSeen()).toBe(firstHeartbeat);
 
@@ -745,6 +759,8 @@ describe('handoff Worker integration', () => {
       const at = Date.now();
       const priorWrites = Array.from({ length: 4 }, (_, id) => ({ extensionId: `fixture-${id}`, at }));
       await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: priorWrites });
+      const attachment = sockets[0].deserializeAttachment() as { heartbeatAttemptAt?: number };
+      sockets[0].serializeAttachment({ ...attachment, heartbeatAttemptAt: at - 20_000 });
       await instance.webSocketMessage(sockets[0], 'ping');
       expect(await state.storage.get('pair-session')).toMatchObject({ connectorHeartbeatWrites: priorWrites });
       await state.storage.put('pair-session', {
@@ -787,6 +803,8 @@ describe('handoff Worker integration', () => {
         const stored = await state.storage.get<Record<string, unknown>>('pair-session');
         await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: [] });
         const live = state.getWebSockets('connector').find((socket) => socket.readyState === WebSocket.OPEN)!;
+        const attachment = live.deserializeAttachment() as { heartbeatAttemptAt?: number };
+        live.serializeAttachment({ ...attachment, heartbeatAttemptAt: Date.now() - 20_000 });
         await instance.webSocketMessage(live, 'ping');
       });
       expect(await lastSeen()).toBe(beforeRevocation);
