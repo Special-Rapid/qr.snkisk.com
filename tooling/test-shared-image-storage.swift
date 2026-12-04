@@ -22,9 +22,50 @@ struct SharedImageStorageTests {
     try checkBusyPreviewRelease(root: root, time: time)
     try checkPublicationTime(root: root, time: time)
     try checkPendingImages(root: root, time: time)
+    try checkForegroundCleanup(root: root, time: time)
     try checkRejectedFormat(root: root, time: time)
     try checkImageAdmission(root: root, time: time)
-    print("Shared image storage: 9 groups passed")
+    print("Shared image storage: 10 groups passed")
+  }
+
+  private static func checkForegroundCleanup(root: URL, time: Date) throws {
+    let files = FileManager.default
+    let directory = root.appendingPathComponent("foreground-cleanup")
+    let storage = SharedImageStorage(directory: directory)
+    storage.pruneExpired(now: time)
+    try require(!files.fileExists(atPath: directory.path), "startup without shares does not create storage")
+
+    let source = root.appendingPathComponent("foreground-source")
+    try Data([1]).write(to: source)
+    let expiredAt = time.addingTimeInterval(-301)
+    let fresh = try storeFile(source, in: storage, at: time)
+    let pinned = try storeFile(source, in: storage, at: expiredAt)
+    let pinnedURL = try storage.openForPreview(pinned, now: expiredAt)
+    let expired = try storeFile(source, in: storage, at: expiredAt)
+    let freshURL = directory.appendingPathComponent("\(fresh).image")
+    let expiredURL = directory.appendingPathComponent("\(expired).image")
+    let expiredPartial = directory.appendingPathComponent(".\(UUID().uuidString.lowercased()).partial")
+    let freshPartial = directory.appendingPathComponent(".\(UUID().uuidString.lowercased()).partial")
+    let unrelated = directory.appendingPathComponent("unrelated.image")
+    try sizedFile(expiredPartial, bytes: 1, at: expiredAt)
+    try sizedFile(freshPartial, bytes: 1, at: time)
+    try sizedFile(unrelated, bytes: 1, at: expiredAt)
+
+    let busyLock = try FileHandle(forUpdating: directory.appendingPathComponent(".admission.lock"))
+    try require(flock(busyLock.fileDescriptor, LOCK_EX) == 0, "fixture holds the write lock")
+    storage.pruneExpired(now: time)
+    try require(files.fileExists(atPath: expiredURL.path), "cleanup defers while the share writer owns the lock")
+    try busyLock.close()
+
+    // Inspect the files directly so reading the chooser does not perform the cleanup.
+    storage.pruneExpired(now: time)
+    try require(!files.fileExists(atPath: expiredURL.path), "cleanup removes the expired share")
+    try require(!files.fileExists(atPath: expiredPartial.path), "cleanup removes the expired staging file")
+    try require(files.fileExists(atPath: freshURL.path), "cleanup preserves the fresh share")
+    try require(files.fileExists(atPath: freshPartial.path), "cleanup preserves recent staging")
+    try require(files.fileExists(atPath: pinnedURL.path), "cleanup preserves a preview already in use")
+    try require(files.fileExists(atPath: unrelated.path), "cleanup preserves unrelated files")
+    try require(storage.remove(pinned), "the preview is deletable once released")
   }
 
   private static func checkImageAdmission(root: URL, time: Date) throws {
