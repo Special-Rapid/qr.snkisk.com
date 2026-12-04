@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
 import {
@@ -16,6 +17,9 @@ type Env = {
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;
   PAIR_ADMISSION_PROTOTYPE?: string;
+  PAIRING_TURNSTILE_SITE_KEY?: string;
+  PAIRING_TURNSTILE_SECRET?: string;
+  PAIRING_TURNSTILE_HOSTNAME?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -1007,7 +1011,7 @@ export default {
         }
       }
 
-      const pairAttempt = createRequest || match?.[2] === "claim";
+      const pairAttempt = (createRequest && admissionEpoch === undefined) || match?.[2] === "claim";
       const sendAttempt = url.pathname === "/api/v1/handoffs";
       const subscriptionAttempt = url.pathname === "/api/v1/connector-links/claim" || match?.[2] === "push-subscriptions";
       if (pairAttempt || sendAttempt || subscriptionAttempt) {
@@ -1040,10 +1044,22 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/api/v1/pairs") {
-      const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
+      const payload = await request.json<unknown>().catch(() => null);
+      const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
       if (body.receiver === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
       if (admissionEpoch !== undefined) {
-        return createReservedWebPair(request, env, body, admissionEpoch);
+        const siteKey = env.PAIRING_TURNSTILE_SITE_KEY?.trim();
+        const secret = env.PAIRING_TURNSTILE_SECRET?.trim();
+        const hostname = env.PAIRING_TURNSTILE_HOSTNAME?.trim();
+        if (!siteKey || !secret || !hostname) return withCors(pairingCreationUnavailable(), request);
+        const challengeRequired = () => withCors(json({ error: "pairing_proof_required", siteKey }, 428), request);
+        if (!hasPairAdmissionProof(body.proof)) return challengeRequired();
+        const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+        if (!await consumeRate(env, ip)) return withCors(json({ error: "rate_limited" }, 429), request);
+        const proof = await verifyPairAdmissionProof(body.proof, { secret, hostname });
+        if (proof.status === "unavailable") return withCors(pairingCreationUnavailable(), request);
+        if (proof.status === "invalid") return challengeRequired();
+        return createReservedWebPair(request, env, body, admissionEpoch, proof);
       }
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const code = createPairCode();
@@ -1620,7 +1636,9 @@ async function reconcileReservedRooms(env: Env, eventTime: number): Promise<void
   if (pending > 0) console.warn("Reserved pairings pending reconciliation", { pending });
 }
 
-async function createReservedWebPair(request: Request, env: Env, body: Record<string, unknown>, epoch: number): Promise<Response> {
+async function createReservedWebPair(
+  request: Request, env: Env, body: Record<string, unknown>, epoch: number, proof: VerifiedPairAdmissionProof,
+): Promise<Response> {
   try {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const code = createPairCode();
@@ -1637,7 +1655,7 @@ async function createReservedWebPair(request: Request, env: Env, body: Record<st
       const reserved = await reservePendingWebPair(env.DB, epoch, {
         code, receiverId, phrase, expiresAt, tokenHash: await hashToken(token),
         label: validateLabel(body.label, "このブラウザ"),
-      });
+      }, proof);
       if (reserved) return withPairCookie(json({ code, phrase, expiresAt, receiverId, attemptId: receiverId, token }), request, code);
     }
   } catch {

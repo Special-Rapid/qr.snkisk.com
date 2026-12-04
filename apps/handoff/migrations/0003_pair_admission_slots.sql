@@ -47,3 +47,14 @@ CREATE TABLE IF NOT EXISTS pair_admission_room_initializations (
   last_reconcile_at INTEGER,
   UNIQUE (slot_id, generation)
 );
+
+-- Preallocated separately from pairing slots so completed pairs can release
+-- their slot immediately while their proof remains consumed until expiry.
+CREATE TABLE IF NOT EXISTS pair_admission_proofs (
+  id INTEGER PRIMARY KEY,
+  digest TEXT UNIQUE,
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  CHECK ((digest IS NULL AND expires_at = 0) OR (digest IS NOT NULL AND expires_at > 0))
+);
+
+CREATE INDEX IF NOT EXISTS idx_pair_admission_proofs_expiry ON pair_admission_proofs (expires_at);

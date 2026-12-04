@@ -1,3 +1,5 @@
+import type { VerifiedPairAdmissionProof } from "./pair-admission-proof";
+
 export type AdmissionState = { enabled: number; epoch: number };
 
 export type PendingWebPair = {
@@ -33,9 +35,12 @@ export async function clearRetiredAdmissionSlots(db: D1Database, cutoff: number)
     )`).bind(cutoff, maxDiscardedReservationsPerSweep).run();
 }
 
-export async function reservePendingWebPair(db: D1Database, epoch: number, pair: PendingWebPair): Promise<boolean> {
+export async function reservePendingWebPair(
+  db: D1Database, epoch: number, pair: PendingWebPair, proof: VerifiedPairAdmissionProof,
+): Promise<boolean> {
   const now = Date.now();
-  const reserved = await db.prepare(`
+  const oldestProof = "FROM pair_admission_proofs ORDER BY expires_at, id LIMIT 1";
+  const reservation = db.prepare(`
     UPDATE pair_admission_slots
     SET generation = generation + 1, code = ?1, receiver_id = ?2,
         token_hash = ?3, phrase = ?4, label = ?5, expires_at = ?6,
@@ -57,9 +62,27 @@ export async function reservePendingWebPair(db: D1Database, epoch: number, pair:
       )
       AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?1)
       AND NOT EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = ?1)
+      AND ?9 > unixepoch('subsec') * 1000
+      AND NOT EXISTS (SELECT 1 FROM pair_admission_proofs WHERE digest = ?10)
+      AND (SELECT expires_at ${oldestProof}) <= unixepoch('subsec') * 1000
     RETURNING id
-  `).bind(pair.code, pair.receiverId, pair.tokenHash, pair.phrase, pair.label, pair.expiresAt, epoch, now).first();
-  return reserved !== null;
+  `).bind(pair.code, pair.receiverId, pair.tokenHash, pair.phrase, pair.label, pair.expiresAt, epoch, now,
+    proof.expiresAt, proof.digest);
+  // A new browser identity and credential bind this exact reservation to the proof.
+  // D1 compares proof expiry and replay-row expiry at the same clock instant.
+  // The oldest row cannot change inside this transaction before it is consumed.
+  // A slot allocated above is the only possible match for the fresh credentials.
+  const consumeProof = db.prepare(`
+    UPDATE pair_admission_proofs
+    SET digest = ?10, expires_at = ?9
+    WHERE id = (SELECT id ${oldestProof}) AND EXISTS (
+      SELECT 1 FROM pair_admission_slots WHERE code = ?1 AND receiver_id = ?2 AND token_hash = ?3
+    )
+    RETURNING id
+  `).bind(pair.code, pair.receiverId, pair.tokenHash, pair.phrase, pair.label, pair.expiresAt, epoch, now,
+    proof.expiresAt, proof.digest);
+  const [reserved, consumed] = await db.batch<{ id: number }>([reservation, consumeProof]);
+  return reserved.results.length === 1 && consumed.results.length === 1;
 }
 
 export type AdmissionSlot = PendingWebPair & {

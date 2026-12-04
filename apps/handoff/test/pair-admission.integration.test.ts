@@ -1,13 +1,31 @@
 import { createScheduledController, env, runInDurableObject, SELF } from 'cloudflare:test';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import receiversMigration from '../migrations/0001_receivers_and_pairs.sql?raw';
 import channelsMigration from '../migrations/0002_delivery_channels.sql?raw';
 import admissionMigration from '../migrations/0003_pair_admission_slots.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
+import { pairAdmissionProofAction } from '../src/pair-admission-proof';
+
+const verificationConfig = {
+  PAIRING_TURNSTILE_SITE_KEY: 'fixture-site-key',
+  PAIRING_TURNSTILE_SECRET: 'fixture-secret',
+  PAIRING_TURNSTILE_HOSTNAME: 'qr.test',
+};
+
+let fixtureNumber = 0;
+const fixtureClientIp = () => `198.51.100.${fixtureNumber}`;
+
+function createPair(body: Record<string, unknown>) {
+  const request = new Request('https://qr.test/api/v1/pairs', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': fixtureClientIp() }, body: JSON.stringify(body),
+  });
+  return worker.fetch(request, { ...env, ...verificationConfig });
+}
 
 function post(path: string, body: Record<string, unknown>, cookie?: string) {
-  const headers = new Headers({ 'content-type': 'application/json' });
+  if (path === 'pairs') return createPair({ ...body, proof: crypto.randomUUID() });
+  const headers = new Headers({ 'content-type': 'application/json', 'cf-connecting-ip': fixtureClientIp() });
   if (cookie) headers.set('cookie', cookie);
   return SELF.fetch(`https://qr.test/api/v1/${path}`, { method: 'POST', headers, body: JSON.stringify(body) });
 }
@@ -32,7 +50,15 @@ async function claimAndConfirmWeb(link: Awaited<ReturnType<typeof reservedLink>>
 }
 
 describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admission', () => {
+  afterEach(() => vi.restoreAllMocks());
+
   beforeEach(async () => {
+    fixtureNumber += 1;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      expect(String(input)).toBe('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+      return Response.json({ success: true, hostname: verificationConfig.PAIRING_TURNSTILE_HOSTNAME,
+        action: pairAdmissionProofAction, challenge_ts: new Date().toISOString() });
+    });
     for (const migration of [receiversMigration, channelsMigration, admissionMigration]) {
       const statements = migration.split(';').map(statement => statement.trim()).filter(Boolean);
       await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
@@ -40,11 +66,95 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await env.DB.batch([
       env.DB.prepare('DELETE FROM pair_admission_room_initializations'),
       env.DB.prepare('DELETE FROM pair_admission_slots'),
+      env.DB.prepare('DELETE FROM pair_admission_proofs'),
       env.DB.prepare('DELETE FROM pairings'),
       env.DB.prepare('DELETE FROM receivers'),
       env.DB.prepare('INSERT INTO pair_admission_slots (id) VALUES (1)'),
+      env.DB.prepare('INSERT INTO pair_admission_proofs (id) VALUES (1), (2), (3), (4), (5)'),
       env.DB.prepare('UPDATE pair_admission_state SET enabled=0, epoch=epoch+1 WHERE singleton=1'),
     ]);
+  });
+
+  it('requires proof and keeps existing reservation status available during verifier failure', async () => {
+    await env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1').run();
+    const missing = await createPair({});
+    expect(missing.status).toBe(428);
+    await expect(missing.json()).resolves.toEqual({ error: 'pairing_proof_required', siteKey: verificationConfig.PAIRING_TURNSTILE_SITE_KEY });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    expect(await env.DB.prepare('SELECT code FROM pair_admission_slots WHERE id=1').first('code')).toBeNull();
+    const reservation = await reservedLink(await post('pairs', {}));
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(null, { status: 503 }));
+    const blocked = await post('pairs', {});
+    expect(blocked.status).toBe(503);
+    expect(blocked.headers.has('set-cookie')).toBe(false);
+    const status = await SELF.fetch(`https://qr.test/api/v1/pairs/${reservation.code}/status`, { headers: { cookie: reservation.cookie } });
+    expect(status.status).toBe(200);
+    await expect(status.json()).resolves.toMatchObject({ status: 'pending', attemptId: reservation.attemptId });
+    expect(await env.DB.prepare('SELECT count(*) AS amount FROM pair_admission_proofs WHERE digest IS NOT NULL').first('amount')).toBe(1);
+  });
+
+  it('allows a single allocation per verified proof even if verification succeeds twice', async () => {
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO pair_admission_slots (id) VALUES (2)'),
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1'),
+    ]);
+    const proof = 'shared-verification-fixture';
+    const responses = await Promise.all([createPair({ proof }), createPair({ proof })]);
+    expect(responses.map(response => response.status).sort()).toEqual([200, 503]);
+    expect(await env.DB.prepare('SELECT count(*) AS amount FROM pair_admission_slots WHERE code IS NOT NULL').first('amount')).toBe(1);
+    expect(await env.DB.prepare('SELECT count(*) AS amount FROM pair_admission_proofs WHERE digest IS NOT NULL').first('amount')).toBe(1);
+    await reservedLink(await post('pairs', {}));
+  });
+
+  it('keeps proof capacity independent and rolls back a reservation if proof consumption fails', async () => {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM pair_admission_proofs'),
+      env.DB.prepare('INSERT INTO pair_admission_proofs(id) VALUES (1)'),
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1'),
+      env.DB.prepare(`CREATE TRIGGER interrupt_proof BEFORE UPDATE OF digest ON pair_admission_proofs
+        BEGIN SELECT RAISE(ABORT, 'test proof interruption'); END`),
+    ]);
+    const proof = 'interrupted-verification-fixture';
+    try {
+      const failed = await createPair({ proof });
+      expect(failed.status).toBe(503);
+      expect(failed.headers.has('set-cookie')).toBe(false);
+      expect(await env.DB.prepare('SELECT generation FROM pair_admission_slots WHERE id=1').first('generation')).toBe(0);
+      expect(await env.DB.prepare('SELECT digest FROM pair_admission_proofs WHERE id=1').first('digest')).toBeNull();
+    } finally {
+      await env.DB.prepare('DROP TRIGGER interrupt_proof').run();
+    }
+    const link = await reservedLink(await createPair({ proof }));
+    const token = await claimAndConfirmWeb(link);
+    const complete = await post(`pairs/${link.code}/confirm`, { role: 'mobile', token, attemptId: link.attemptId });
+    expect(complete.status).toBe(200);
+    expect(await env.DB.prepare('SELECT code FROM pair_admission_slots WHERE id=1').first('code')).toBeNull();
+    expect((await createPair({ proof })).status).toBe(503);
+    expect((await post('pairs', {})).status).toBe(503);
+    expect(await env.DB.prepare('SELECT count(*) AS amount FROM pair_admission_proofs').first('amount')).toBe(1);
+    await env.DB.prepare('UPDATE pair_admission_proofs SET expires_at=? WHERE id=1').bind(Date.now() - 1).run();
+    await reservedLink(await post('pairs', {}));
+  });
+
+  it('keeps a live proof row when the worker clock is ahead of D1', async () => {
+    const currentTime = Date.now();
+    const retainedDigest = await hashToken('retained-verification-fixture');
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM pair_admission_proofs'),
+      env.DB.prepare('INSERT INTO pair_admission_proofs(id,digest,expires_at) VALUES (1,?,?)')
+        .bind(retainedDigest, currentTime + 120_000),
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1'),
+    ]);
+    const aheadClock = vi.spyOn(Date, 'now').mockReturnValue(currentTime + 180_000);
+    try {
+      const response = await post('pairs', {});
+      expect(response.status).toBe(503);
+      expect(response.headers.has('set-cookie')).toBe(false);
+      expect(await env.DB.prepare('SELECT digest FROM pair_admission_proofs WHERE id=1').first('digest')).toBe(retainedDigest);
+      expect(await env.DB.prepare('SELECT generation FROM pair_admission_slots WHERE id=1').first('generation')).toBe(0);
+    } finally {
+      aheadClock.mockRestore();
+    }
   });
 
   it('enforces the last slot and completes legacy and reserved attempts while admission is paused', async () => {
@@ -98,8 +208,8 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     const response = await worker.fetch(new Request('https://qr.test/api/v1/pairs', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: '{}',
-    }), { ...env, PAIR_DO: pauseOnlyRooms });
+      body: JSON.stringify({ proof: 'room-compatibility-fixture' }),
+    }), { ...env, ...verificationConfig, PAIR_DO: pauseOnlyRooms });
     expect(response.status).toBe(503);
     expect(response.headers.has('set-cookie')).toBe(false);
     expect(roomPaths).toEqual(['/rate', '/legacy-pair-storage']);
