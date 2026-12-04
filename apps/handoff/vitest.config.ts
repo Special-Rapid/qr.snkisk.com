@@ -4,14 +4,15 @@ import { defineConfig } from 'vitest/config';
 const connectorMode = process.env.HANDOFF_TEST_LEGACY === "1" ? "false"
   : process.env.HANDOFF_TEST_DISABLED === "1" ? "disabled" : "true";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [cloudflareTest({
     wrangler: { configPath: './wrangler.jsonc' },
     miniflare: {
       bindings: {
         APPROVED_CHROME_EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop',
         CONNECTOR_RUNTIME_V2: connectorMode,
+        ...(mode === "creation-pause" ? { PAIR_CREATION_PAUSED: "true" } : {}),
       },
     },
   })],
-});
+}));
