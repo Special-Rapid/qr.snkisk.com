@@ -2,11 +2,40 @@ import ExpoModulesCore
 import Foundation
 import Vision
 
+private let controlScanRequestKey = "qr-scan.control.image-scan-request"
+private let controlScanNotification = Notification.Name("QRScanControlImageScanRequested")
+private let controlScanRequestMaximumAge: TimeInterval = 60
+
 public class QrScanOcrModule: Module {
   private let sharedImages = SharedImageStorage.appGroupStorage()
 
+  @objc private func handleControlScanRequest(_ notification: Notification) {
+    sendEvent("onControlScanRequested")
+  }
+
   public func definition() -> ModuleDefinition {
     Name("QrScanOcr")
+
+    Events("onControlScanRequested")
+
+    OnStartObserving("onControlScanRequested") {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(handleControlScanRequest(_:)), name: controlScanNotification, object: nil
+      )
+    }
+
+    OnStopObserving("onControlScanRequested") {
+      NotificationCenter.default.removeObserver(self, name: controlScanNotification, object: nil)
+    }
+
+    AsyncFunction("takeControlScanRequest") { () -> Double? in
+      let defaults = UserDefaults.standard
+      guard let requestedAt = defaults.object(forKey: controlScanRequestKey) as? Date else { return nil }
+      defaults.removeObject(forKey: controlScanRequestKey)
+      let age = Date().timeIntervalSince(requestedAt)
+      guard age >= 0 && age < controlScanRequestMaximumAge else { return nil }
+      return requestedAt.addingTimeInterval(controlScanRequestMaximumAge).timeIntervalSince1970 * 1_000
+    }.runOnQueue(.main)
 
     AsyncFunction("recognizeUrlText") { (uri: String) -> [String: Any] in
       guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
