@@ -112,13 +112,12 @@ export class PairingRoom extends DurableObject<Env> {
 
   async alarm() {
     const now = Date.now();
-    const { session, expired, reclaimable } = await this.ctx.storage.transaction(async (transaction) => {
+    const { session, expired, reclaimable, rateExpired } = await this.ctx.storage.transaction(async (transaction) => {
       const attempts = await transaction.get<number[]>(this.attemptsKey);
       if (attempts) {
         const deadline = Math.max(...attempts) + RATE_WINDOW_MS;
         if (deadline > now) await transaction.setAlarm(deadline);
-        else await transaction.delete(this.attemptsKey);
-        return { session: null, expired: false, reclaimable: false };
+        return { session: null, expired: false, reclaimable: false, rateExpired: deadline <= now };
       }
       const session = await transaction.get<PairSession>(this.sessionKey) ?? null;
       const expired = session?.status === "pending" && !session.persistingPair && session.expiresAt <= now;
@@ -134,9 +133,21 @@ export class PairingRoom extends DurableObject<Env> {
         const next = this.nextAlarm(reclaimable ? null : session, events);
         if (next !== null) await transaction.setAlarm(next);
       }
-      return { session, expired, reclaimable };
+      return { session, expired, reclaimable, rateExpired: false };
     });
-    if (reclaimable && session) await this.reclaimAbandonedSession(session.web.id);
+    if (rateExpired) {
+      await this.reclaimExpiredKey(this.attemptsKey, async () => {
+        const attempts = await this.ctx.storage.get<number[]>(this.attemptsKey);
+        const boundary = Date.now() - RATE_WINDOW_MS;
+        return attempts !== undefined && attempts.every((timestamp) => timestamp <= boundary);
+      });
+    }
+    if (reclaimable && session) {
+      await this.reclaimExpiredKey(this.sessionKey, async () => {
+        const current = await this.getSession();
+        return current?.web.id === session.web.id && this.isReclaimableSession(current, Date.now());
+      });
+    }
     if (expired) this.broadcast({ type: "expired" });
     if (session?.persistingPair) {
       await this.finishPairing(session).catch(() => {});
@@ -148,20 +159,19 @@ export class PairingRoom extends DurableObject<Env> {
       && session.expiresAt + EXPIRED_PAIR_RETENTION_MS <= now;
   }
 
-  private async reclaimAbandonedSession(expectedWebId: string): Promise<void> {
+  private async reclaimExpiredKey(key: string, isStillExpired: () => Promise<boolean>): Promise<void> {
     const result = await this.ctx.blockConcurrencyWhile(async () => {
       try {
-        const session = await this.getSession();
-        if (session?.web.id !== expectedWebId || !this.isReclaimableSession(session, Date.now())) return null;
+        if (!await isStillExpired()) return null;
 
-        // A new generation writes the session and alarm together. Keep the
-        // recheck and deletion in one storage-only concurrency block.
+        // New state and its alarm are written together. Hold the storage-only
+        // concurrency block between checking them and deleting storage.
         const storage = this.ctx.storage;
         const keys = await storage.list({ limit: 2 });
-        if (keys.size === 1 && keys.has(this.sessionKey) && await storage.getAlarm() === null) {
+        if (keys.size === 1 && keys.has(key) && await storage.getAlarm() === null) {
           await storage.deleteAll();
         } else {
-          await storage.delete(this.sessionKey);
+          await storage.delete(key);
         }
         return null;
       } catch (error) {
