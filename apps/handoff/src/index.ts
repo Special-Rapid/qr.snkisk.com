@@ -8,6 +8,7 @@ type Env = {
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
   APPROVED_CHROME_EXTENSION_ID?: string;
   CONNECTOR_RUNTIME_V2?: string;
+  PAIR_CREATION_PAUSED?: string;
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_KEY?: string;
   VAPID_SUBJECT?: string;
@@ -90,6 +91,13 @@ function approvedConnectorExtension(env: Env): string | null {
   return isExtensionId(extensionId) ? extensionId : "";
 }
 
+function pairingCreationPaused(env: Env): boolean {
+  return env.PAIR_CREATION_PAUSED === "true";
+}
+
+function pairingCreationUnavailable() {
+  return json({ error: "try_again" }, 503);
+}
 
 export class PairingRoom extends DurableObject<Env> {
   private readonly attemptsKey = "attempts";
@@ -102,6 +110,7 @@ export class PairingRoom extends DurableObject<Env> {
     if (url.pathname === "/rate" && request.method === "POST") return this.rateLimit();
 
     if (request.method === "GET" && url.pathname === "/status") return this.status(request);
+    if (request.method === "GET" && url.pathname === "/legacy-pair-storage") return this.legacyPairStorage();
     if (request.method === "GET" && url.pathname === "/events") return this.events(request);
     if (request.method === "GET" && (url.pathname === "/ws" || url.pathname === "/connector-ws")) return this.socket(request);
 
@@ -210,15 +219,29 @@ export class PairingRoom extends DurableObject<Env> {
       web: { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body.label, "このブラウザ"), confirmed: false }
     };
     const created = await this.ctx.storage.transaction(async (transaction) => {
+      if (pairingCreationPaused(this.env)) return "paused";
       const existing = await transaction.get<PairSession>(this.sessionKey);
       if (existing && (existing.status === "paired" || existing.status === "revoked" || existing.persistingPair
-        || (existing.status === "pending" && existing.expiresAt > Date.now()))) return false;
+        || (existing.status === "pending" && existing.expiresAt > Date.now()))) return "occupied";
       await transaction.put(this.sessionKey, session);
       await transaction.setAlarm(session.expiresAt);
-      return true;
+      return "created";
     });
-    if (!created) return json({ error: "code_in_use" }, 409);
+    if (created === "paused") return pairingCreationUnavailable();
+    if (created === "occupied") return json({ error: "code_in_use" }, 409);
     return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, attemptId: session.web.id, token });
+  }
+
+  private async legacyPairStorage() {
+    // An empty observation is local to this room and Worker version. It does
+    // not certify that older writers or a committed D1 pair are absent.
+    if (!pairingCreationPaused(this.env)) return pairingCreationUnavailable();
+    const state = await this.ctx.storage.transaction(async (transaction) => {
+      if (await transaction.get(this.sessionKey) !== undefined) return "retained";
+      const keys = await transaction.list({ limit: 1 });
+      return keys.size > 0 || await transaction.getAlarm() !== null ? "unknown" : "empty";
+    });
+    return json({ state });
   }
 
   private async claim(body: Record<string, unknown>) {
@@ -760,6 +783,9 @@ export default {
     if (request.method === "POST") {
       const rejected = checkHandoffPostPrerequisites(request, env, url, match);
       if (rejected) return withCors(rejected, request);
+      if (url.pathname === "/api/v1/pairs" && pairingCreationPaused(env)) {
+        return withCors(pairingCreationUnavailable(), request);
+      }
 
       const pairAttempt = url.pathname === "/api/v1/pairs" || match?.[2] === "claim";
       const sendAttempt = url.pathname === "/api/v1/handoffs";
