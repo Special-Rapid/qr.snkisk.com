@@ -928,27 +928,44 @@ export class PairingRoom extends DurableObject<Env> {
       WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
       LIMIT 1 OFFSET ?
     )`;
+    // Admit both new receiver rows together. The final lookup also recognizes
+    // an exact retry after a previous batch committed.
     const results = await this.env.DB.batch([
-      this.env.DB.prepare(`INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at)
-        SELECT ?, ?, 'web', ?, ? WHERE ${quotaAvailable}
-          AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?)`)
-        .bind(session.web.id, session.web.tokenHash, session.web.label, now, mobile.id, MAX_ACTIVE_PAIRINGS - 1, session.code),
-      this.env.DB.prepare(`INSERT OR IGNORE INTO receivers (id, token_hash, kind, label, created_at)
-        SELECT ?, ?, 'mobile', ?, ? WHERE EXISTS (SELECT 1 FROM receivers WHERE id = ? AND revoked_at IS NULL)`)
-        .bind(mobile.id, mobile.tokenHash, mobile.label, now, session.web.id),
-      this.env.DB.prepare(`INSERT OR IGNORE INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at)
+      this.env.DB.prepare(`WITH proposed (code, web_id, web_hash, web_label, mobile_id, mobile_hash, mobile_label, created_at) AS (
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ), eligible AS (
+        SELECT * FROM proposed
+        WHERE web_id <> mobile_id
+          AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = proposed.code)
+          AND NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = proposed.web_id
+            AND (r.token_hash <> proposed.web_hash OR r.kind <> 'web' OR r.revoked_at IS NOT NULL))
+          AND NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = proposed.mobile_id
+            AND (r.token_hash <> proposed.mobile_hash OR r.kind <> 'mobile' OR r.revoked_at IS NOT NULL))
+          AND ${quotaAvailable}
+      )
+      INSERT INTO receivers (id, token_hash, kind, label, created_at)
+      SELECT web_id, web_hash, 'web', web_label, created_at FROM eligible
+        WHERE NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = eligible.web_id)
+      UNION ALL
+      SELECT mobile_id, mobile_hash, 'mobile', mobile_label, created_at FROM eligible
+        WHERE NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = eligible.mobile_id)`)
+        .bind(session.code, session.web.id, session.web.tokenHash, session.web.label,
+          mobile.id, mobile.tokenHash, mobile.label, now, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
+      this.env.DB.prepare(`INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at)
         SELECT ?, w.id, m.id, ? FROM receivers w, receivers m
         WHERE w.id = ? AND w.token_hash = ? AND w.kind = 'web' AND w.revoked_at IS NULL
           AND m.id = ? AND m.token_hash = ? AND m.kind = 'mobile' AND m.revoked_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?)
           AND ${quotaAvailable}`)
-        .bind(session.code, now, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
+        .bind(session.code, now, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash,
+          session.code, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
       this.env.DB.prepare(`SELECT p.id FROM pairings p
         JOIN receivers w ON w.id = p.web_receiver_id JOIN receivers m ON m.id = p.mobile_receiver_id
         WHERE p.id = ? AND w.id = ? AND w.token_hash = ? AND m.id = ? AND m.token_hash = ?
           AND p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL`)
         .bind(session.code, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash)
     ]);
-    return results[3].results.length === 1;
+    return results[2].results.length === 1;
   }
 
   private async getSession() { return (await this.ctx.storage.get<PairSession>(this.sessionKey)) ?? null; }
