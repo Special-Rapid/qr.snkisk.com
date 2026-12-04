@@ -12,6 +12,7 @@ export default defineConfig(({ mode }) => ({
         APPROVED_CHROME_EXTENSION_ID: 'abcdefghijklmnopabcdefghijklmnop',
         CONNECTOR_RUNTIME_V2: connectorMode,
         ...(mode === "creation-pause" ? { PAIR_CREATION_PAUSED: "true" } : {}),
+        ...(mode === "pair-admission" ? { PAIR_ADMISSION_PROTOTYPE: "true" } : {}),
       },
     },
   })],
