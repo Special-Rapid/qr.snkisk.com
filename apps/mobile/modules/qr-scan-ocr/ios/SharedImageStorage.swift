@@ -144,6 +144,21 @@ final class SharedImageStorage {
     }) ?? false
   }
 
+  func pruneExpired(now: Date = Date()) {
+    guard files.fileExists(atPath: directory.path) else { return }
+    try? withDirectoryLock {
+      guard let entries = files.enumerator(
+        at: directory, includingPropertiesForKeys: nil, options: .skipsSubdirectoryDescendants,
+        errorHandler: { _, _ in true }
+      ) else { return }
+      for case let url as URL in entries where Self.isStoredImage(url) {
+        if (try? isExpired(url, now: now)) == true {
+          _ = try? removeIfUnused(url)
+        }
+      }
+    }
+  }
+
   private func remainingCapacity(now: Date) throws -> Int {
     var enumerationError: Error?
     guard let entries = files.enumerator(at: directory, includingPropertiesForKeys: nil,
@@ -156,17 +171,7 @@ final class SharedImageStorage {
 
     var count = 0
     var bytes = 0
-    for case let url as URL in entries {
-      let name = url.lastPathComponent
-      let token: String
-      if name.hasSuffix(".image") {
-        token = String(name.dropLast(".image".count))
-      } else if name.hasPrefix("."), name.hasSuffix(".partial") {
-        token = String(name.dropFirst().dropLast(".partial".count))
-      } else {
-        continue
-      }
-      guard Self.isToken(token) else { continue }
+    for case let url as URL in entries where Self.isStoredImage(url) {
       if try isExpired(url, now: now), try removeIfUnused(url) { continue }
 
       let entry = try Self.openFile(url, flags: O_RDONLY | O_NONBLOCK)
@@ -176,6 +181,15 @@ final class SharedImageStorage {
     }
     if let enumerationError { throw enumerationError }
     return count < Self.maximumPendingImages ? Self.maximumStoredBytes - bytes : 0
+  }
+
+  private static func isStoredImage(_ url: URL) -> Bool {
+    let name = url.lastPathComponent
+    if name.hasSuffix(".image") { return isToken(String(name.dropLast(".image".count))) }
+    if name.hasPrefix("."), name.hasSuffix(".partial") {
+      return isToken(String(name.dropFirst().dropLast(".partial".count)))
+    }
+    return false
   }
 
   private func removeIfUnused(_ url: URL) throws -> Bool {
