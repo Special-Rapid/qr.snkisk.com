@@ -49,6 +49,16 @@ async function claimAndConfirmWeb(link: Awaited<ReturnType<typeof reservedLink>>
   return token;
 }
 
+const reconciliationCron = '* * * * *';
+
+it('does not access D1 on a scheduled tick while admission is off', async () => {
+  await expect(worker.scheduled(createScheduledController({ cron: reconciliationCron }), {
+    ...env,
+    PAIR_ADMISSION_PROTOTYPE: undefined,
+    get DB(): never { throw new Error('Disabled admission must not access D1'); },
+  })).resolves.toBeUndefined();
+});
+
 describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admission', () => {
   afterEach(() => vi.restoreAllMocks());
 
@@ -263,7 +273,7 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       await env.DB.prepare('DROP TRIGGER interrupt_receipt').run();
     }
 
-    await worker.scheduled(createScheduledController(), env as Parameters<typeof worker.scheduled>[1]);
+    await worker.scheduled(createScheduledController({ cron: reconciliationCron }), env as Parameters<typeof worker.scheduled>[1]);
     expect(await env.DB.prepare('SELECT code FROM pair_admission_room_initializations WHERE code=?').bind(link.code).first()).toBeNull();
     expect(await env.DB.prepare('SELECT code FROM pair_admission_slots WHERE id=1').first('code')).toBeNull();
     const settled = await SELF.fetch(`https://qr.test/api/v1/pairs/${link.code}/status`, { headers: { cookie: link.cookie } });
