@@ -73,5 +73,6 @@
     "@expo/fingerprint": {
       "minimatch": "11.0.10"
     }
-  }
+  },
+  "license": "MIT"
 }
