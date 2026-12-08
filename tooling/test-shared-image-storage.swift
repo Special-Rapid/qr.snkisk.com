@@ -64,6 +64,12 @@ struct SharedImageStorageTests {
     try require(files.fileExists(atPath: freshURL.path), "cleanup preserves the fresh share")
     try require(files.fileExists(atPath: freshPartial.path), "cleanup preserves recent staging")
     try require(files.fileExists(atPath: pinnedURL.path), "cleanup preserves a preview already in use")
+    let newPreview = try? storage.openForPreview(pinned, now: time)
+    try require(newPreview == nil, "a pin must not allow a new preview after expiry")
+    let directoryProtection = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    let imageProtection = try pinnedURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+    try require(directoryProtection.isExcludedFromBackup == true, "the shared image directory must be excluded from backup")
+    try require(imageProtection.isExcludedFromBackup == true, "published shares must retain backup exclusion")
     try require(files.fileExists(atPath: unrelated.path), "cleanup preserves unrelated files")
     try require(storage.remove(pinned), "the preview is deletable once released")
   }
