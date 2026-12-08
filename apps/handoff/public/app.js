@@ -807,7 +807,7 @@ async function revokePair() {
     state.localRevocation = request;
     const ownsFeedback = () => request.unpairedEpoch === state.pairEpoch && state.revocationFeedback === "revokePending";
     try {
-        const result = await api(pairPath(pair.code, "revoke"), { method: "POST", body: {} });
+        const result = await api(pairPath(pair.code, "revoke"), { method: "POST", body: { attemptId: pair.receiverId } });
         if (result?.status !== "revoked")
             throw new Error(t("genericError"));
         if (isActivePair(pair))
