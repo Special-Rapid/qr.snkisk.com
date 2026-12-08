@@ -3,7 +3,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
 import { claimPair, confirmPair, getMobileDevices, getPairStatus, loadMobileIdentity, mobileDeviceLabel, refreshMobileIdentityLabel, revokePair, savePairedMobileIdentity, type MobileIdentity, type PairedPcDevice, type PairCredential } from '../lib/handoff';
 import { usePreferences } from '../lib/preferences';
-import { isExpiredPairLookup } from '../lib/pair-status';
+import { isExpiredPairLookup, isUnavailableMobileIdentity } from '../lib/pair-status';
 import { getStrings, handoffErrorMessage } from '../lib/strings';
 import { createPairStyles, getPalette } from '../lib/theme';
 
@@ -11,6 +11,7 @@ export default function PairScreen() {
   const { resolvedTheme, locale } = usePreferences();
   const t = useMemo(() => getStrings(locale), [locale]);
   const pairingInputStatus = t.pairingInputStatus;
+  const pairingRegistrationUnavailable = t.pairingRegistrationUnavailable;
   const pairRemoteRevoked = t.pairRemoteRevoked;
   const pairCodeExpired = t.pairCodeExpired;
   const pairComplete = t.pairComplete;
@@ -20,6 +21,7 @@ export default function PairScreen() {
   const [identity, setIdentity] = useState<MobileIdentity | null>(null);
   const [identityReady, setIdentityReady] = useState(false);
   const [identityError, setIdentityError] = useState(false);
+  const [identityCheck, setIdentityCheck] = useState(0);
   const [devices, setDevices] = useState<PairedPcDevice[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -32,19 +34,43 @@ export default function PairScreen() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     void (async () => {
+      let storedIdentity: MobileIdentity | null = null;
       try {
-        const storedIdentity = await loadMobileIdentity();
-        const currentIdentity = storedIdentity ? await refreshMobileIdentityLabel(storedIdentity).catch(() => storedIdentity) : null;
-        setIdentity(currentIdentity);
-        await refreshDevices(currentIdentity);
-      } catch {
-        setIdentityError(true);
-        setMessage(pairingInputStatus);
+        storedIdentity = await loadMobileIdentity();
+        if (!storedIdentity) {
+          if (!active) return;
+          setIdentity(null);
+          setDevices([]);
+          setIdentityError(false);
+          return;
+        }
+
+        const current = await getMobileDevices(storedIdentity);
+        if (!active) return;
+        setIdentity(storedIdentity);
+        setDevices(current.devices);
+        setIdentityError(false);
+        const updated = await refreshMobileIdentityLabel(storedIdentity).catch(() => storedIdentity);
+        if (active) setIdentity(updated);
+      } catch (error) {
+        if (!active) return;
+        if (storedIdentity && isUnavailableMobileIdentity(error)) {
+          setIdentity(null);
+          setDevices([]);
+          setIdentityError(false);
+          setMessage(pairingRegistrationUnavailable);
+        } else {
+          setIdentityError(true);
+          setMessage(pairingInputStatus);
+        }
+      } finally {
+        if (active) setIdentityReady(true);
       }
-      finally { setIdentityReady(true); }
     })();
-  }, [refreshDevices, pairingInputStatus]);
+    return () => { active = false; };
+  }, [identityCheck, pairingInputStatus, pairingRegistrationUnavailable]);
 
   useEffect(() => {
     if (!pair || pair.status === 'paired' || busy) return;
@@ -85,7 +111,13 @@ export default function PairScreen() {
       setPair(credential);
       setMessage(t.pairingMessage);
     } catch (error) {
-      setMessage(handoffErrorMessage(t, error));
+      if (identity && isUnavailableMobileIdentity(error)) {
+        setIdentity(null);
+        setDevices([]);
+        setMessage(pairingRegistrationUnavailable);
+      } else {
+        setMessage(handoffErrorMessage(t, error));
+      }
     } finally { setBusy(false); }
   };
 
@@ -132,6 +164,12 @@ export default function PairScreen() {
   };
 
   const canStart = identityReady && !identityError && (!pair || pair.status === 'paired');
+  const retryIdentityCheck = () => {
+    setIdentityReady(false);
+    setIdentityError(false);
+    setMessage('');
+    setIdentityCheck((attempt) => attempt + 1);
+  };
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content}>
     <View style={styles.pageIntro}>
       <Text style={styles.eyebrow}>{t.pcLinkEyebrow}</Text>
@@ -147,6 +185,10 @@ export default function PairScreen() {
         <Pressable accessibilityRole="button" accessibilityLabel={`${device.label}${t.pairRemoveLabel}`} disabled={removingId === device.id} onPress={() => confirmRemoveDevice(device)} style={styles.remove}><Text style={styles.removeText}>{removingId === device.id ? t.pairRemoving : t.pairRemove}</Text></Pressable>
       </View>)}
     </View>
+
+    {identityError && <Pressable accessibilityRole="button" onPress={retryIdentityCheck} style={styles.secondary}>
+      <Text style={styles.secondaryText}>{t.pairingRegistrationRetry}</Text>
+    </Pressable>}
 
     {canStart && <View style={styles.card}>
       <Text style={styles.label}>{t.pairAddPc}</Text>
