@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
 import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
@@ -503,7 +504,10 @@ export class PairingRoom extends DurableObject<Env> {
       return current;
     });
     if (!attempt) return null;
-    const persisted = await this.persistPair(attempt);
+    const persisted = await this.persistPair(attempt).catch((error: unknown) => {
+      if (!pairStorageAtCapacity(error)) throw error;
+      return false;
+    });
     const finalized = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id) return { session: null, notify: false };
@@ -1303,7 +1307,8 @@ export default {
 function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pair: RegExpMatchArray | null): Response | null {
   switch (url.pathname) {
     case "/api/v1/pairs":
-      return null;
+      if (extensionOriginId(request)) return json({ error: "extension_pairing_removed" }, 410);
+      return checkPairingJsonRequest(request, url);
     case "/api/v1/connector-links/claim": {
       const extensionId = extensionOriginId(request);
       if (!extensionId) return json({ error: "unauthorized" }, 401);
@@ -1323,6 +1328,7 @@ function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pai
 
   switch (pair[2]) {
     case "claim":
+      return checkPairingJsonRequest(request, url);
     case "confirm":
     case "revoke":
       // Deployed mobile clients send their pairing credential in the JSON.
@@ -1341,6 +1347,16 @@ function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pai
     default:
       return json({ error: "not_found" }, 404);
   }
+}
+
+function checkPairingJsonRequest(request: Request, url: URL): Response | null {
+  const origin = request.headers.get("origin");
+  if (request.headers.get("sec-fetch-site") === "cross-site" || (origin !== null && origin !== url.origin)) {
+    return json({ error: "forbidden_origin" }, 403);
+  }
+
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  return mediaType === "application/json" ? null : json({ error: "unsupported_media_type" }, 415);
 }
 
 async function boundedHandoffRequest(request: Request): Promise<Request | Response> {
@@ -1675,7 +1691,11 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
   if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
-  const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS);
+  const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
+    .catch((error: unknown) => {
+      if (!pairStorageAtCapacity(error)) throw error;
+      return "unavailable" as const;
+    });
   if (result === "prepared" && slot.mobileId) {
     const identity: RoomInitialization = {
       code: slot.code, slotId: slot.id, generation: slot.generation, webId: slot.receiverId, mobileId: slot.mobileId,

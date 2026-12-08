@@ -55,6 +55,12 @@ Webの編集元は [web/README.md](web/README.md) のTypeScriptです。`notific
 
 連携コードの作成・再作成中は即座に待機状態を表示し、両入口を無効にして重複起動を防ぐ。待機中の言語・テーマ切替でも状態を保ち、成功・失敗のどちらでも操作可能な状態へ戻す。
 
+## Pairing storage limits
+
+D1 counts retained pairing and receiver rows, including revoked rows. Migration 0004 seeds both counts from the existing database and seeds capacity for 2,048 pairings and 4,096 receivers. The database counts both confirmation paths. Set both rows' `enforced` flags together only after the compatible Worker is deployed and the recorded counts match the actual counts with available capacity. To return to counting only, set both flags to zero; reverting the Worker alone does not remove database triggers. A failed allocation rolls back the complete confirmation batch; existing pairings, credentials, and delivery are preserved. Repeating confirmation of the same committed pairing consumes no additional capacity. Only deleting a row releases its corresponding capacity. Operational checks compare the budget counts with the actual table counts and watch for rejections. Do not use `INSERT OR REPLACE` for these tables.
+
+Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
+
 ## Web inbox connection budgets
 
 Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.

@@ -35,8 +35,42 @@ beforeEach(async () => {
 });
 
 async function api(path: string, init: RequestInit = {}) {
-  return SELF.fetch(new Request(`https://qr.test${path}`, init));
+  const headers = new Headers(init.headers);
+  if (typeof init.body === "string" && !headers.has("content-type")) headers.set("content-type", "application/json");
+  return SELF.fetch(new Request(`https://qr.test${path}`, { ...init, headers }));
 }
+
+describe('pairing request format', () => {
+  it('applies browser origin and JSON requirements to both public pairing endpoints', async () => {
+    const routes = ['/api/v1/pairs', '/api/v1/pairs/AB2CDE3F/claim'];
+    for (const route of routes) {
+      const browser = await api(route, {
+        method: 'POST', body: '{}',
+        headers: { 'content-type': 'application/json', origin: 'https://other.test' },
+      });
+      expect(browser.status).toBe(403);
+
+      const invalidFormat = await api(route, {
+        method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' },
+      });
+      expect(invalidFormat.status).toBe(415);
+    }
+    await runInDurableObject(env.PAIR_DO.getByName('rate:unknown'), async (_instance, state) => {
+      expect(await state.storage.list()).toEqual(new Map());
+    });
+  });
+
+  it.skipIf(creationPaused)('allows current same-origin browser creation and native JSON claim', async () => {
+    const created = await api('/api/v1/pairs', {
+      method: 'POST', body: '{}',
+      headers: { 'content-type': 'application/json; charset=utf-8', origin: 'https://qr.test', 'sec-fetch-site': 'same-origin' },
+    });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const claim = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{"label":"QR Scan"}' });
+    expect(claim.status).toBe(200);
+  });
+});
 
 describe('pair creation maintenance', () => {
   it.skipIf(creationPaused)('only observes legacy room storage in pause mode', async () => {
