@@ -64,6 +64,7 @@ final class SharedImageStorage {
 
   func store(_ source: FileHandle, clock: () -> Date = Date.init, validate: (URL) throws -> Void = { _ in }) throws -> String {
     try withDirectoryLock {
+      try excludeFromBackup(directory)
       let available = try remainingCapacity(now: clock())
       let byteLimit = min(available, Self.maximumImageBytes)
       let size = try Self.regularFileSize(source)
@@ -76,6 +77,7 @@ final class SharedImageStorage {
         try? output.close()
         try? files.removeItem(at: staging)
       }
+      try excludeFromBackup(staging)
       var written = 0
       while let data = try source.read(upToCount: 64 * 1024), !data.isEmpty {
         guard data.count <= byteLimit - written else { throw CocoaError(.fileWriteOutOfSpace) }
@@ -86,7 +88,14 @@ final class SharedImageStorage {
       try output.close()
       try validate(staging)
       try files.setAttributes([.modificationDate: clock()], ofItemAtPath: staging.path)
-      try files.moveItem(at: staging, to: imageURL(token))
+      let destination = imageURL(token)
+      try files.moveItem(at: staging, to: destination)
+      do {
+        try excludeFromBackup(destination)
+      } catch {
+        try? files.removeItem(at: destination)
+        throw error
+      }
       return token
     }
   }
@@ -98,10 +107,10 @@ final class SharedImageStorage {
       _ = try? remainingCapacity(now: now)
       return try previewLock.withLock {
         let url = imageURL(token)
+        guard try !isExpired(url, now: now) else { throw CocoaError(.fileReadNoSuchFile) }
         if pinnedImages[token] != nil { return url }
         let image = try Self.openFile(url, flags: O_RDONLY | O_NONBLOCK)
         guard try Self.regularFileSize(image) > 0,
-              try !isExpired(url, now: now),
               flock(image.fileDescriptor, LOCK_SH | LOCK_NB) == 0 else {
           throw CocoaError(.fileReadNoSuchFile)
         }
@@ -147,6 +156,7 @@ final class SharedImageStorage {
   func pruneExpired(now: Date = Date()) {
     guard files.fileExists(atPath: directory.path) else { return }
     try? withDirectoryLock {
+      try? excludeFromBackup(directory)
       guard let entries = files.enumerator(
         at: directory, includingPropertiesForKeys: nil, options: .skipsSubdirectoryDescendants,
         errorHandler: { _, _ in true }
@@ -155,8 +165,19 @@ final class SharedImageStorage {
         if (try? isExpired(url, now: now)) == true {
           _ = try? removeIfUnused(url)
         }
+        if let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+           attributes.isRegularFile == true, attributes.isSymbolicLink != true {
+          try? excludeFromBackup(url)
+        }
       }
     }
+  }
+
+  private func excludeFromBackup(_ url: URL) throws {
+    var location = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try location.setResourceValues(values)
   }
 
   private func remainingCapacity(now: Date) throws -> Int {

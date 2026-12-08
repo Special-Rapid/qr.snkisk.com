@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const read = (path: string) => readFile(new URL(path, import.meta.url), 'utf8');
 
-test('iOS shared images stay in local storage and Android capture remains one frame', async () => {
+test('iOS sharing remains local and Android capture remains one frame', async () => {
   const [appConfig, manifest, tile, activity, extension, route, colors, nightColors, strings, japaneseStrings] = await Promise.all([
     read('../app.json'),
     read('../android/app/src/main/AndroidManifest.xml'),
@@ -111,8 +111,9 @@ test('iOS image selection keeps processing local and enters the existing scanner
   assert.match(route, /uri\?\.startsWith\('file:\/\/'\)/);
   assert.match(route, /selectImageForScan\(\{ kind: 'shared', token \}\);\s*router\.replace\('\/'\)/);
   assert.match(route, /selectImageForScan\(\{ kind: 'photo', uri \}\);\s*router\.replace\('\/'\)/);
-  assert.match(shareExtension, /storage\.store\(source, validate: Self\.validateImage\)/);
-  assert.match(shareExtension, /SharedImageStorage\.imageSourceForDecoding\(at: url\)/);
+  assert.doesNotMatch(shareExtension, /SharedImageStorage|\.store\(/);
+  assert.match(shareExtension, /ShareImageReader\.read\(url/);
+  assert.match(shareExtension, /\.localOnly: true/);
   assert.match(storage, /try validate\(staging\)[\s\S]*?try files\.moveItem\(at: staging/);
   assert.doesNotMatch(shareExtension, /context\.open\(|qrscan:\/\//);
   assert.match(settings, /router\.push\('\/image-scan' as never\)/);

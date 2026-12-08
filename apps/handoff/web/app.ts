@@ -24,7 +24,7 @@ type ReceiverState = {
 };
 type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown };
 type Fields = Record<string, unknown>;
-type ApiError = Error & { status: number; code: unknown };
+type ApiError = Error & { status: number; code: unknown; siteKey?: string };
 type ExtensionRuntime = {
   lastError?: unknown;
   sendMessage(id: string, message: { type: "connector.claim"; token: string; extensionId: string }, callback: (response: unknown) => void): void;
@@ -39,7 +39,7 @@ const preferencesKey = "qr-scan-web-receiver-preferences";
 const messages = {
   ja: {
     navInbox: "受信箱", navDevices: "デバイス", navSettings: "設定", navMenu: "メインメニュー", railNote: "スマホで読み取った内容を、このPCで安全に開けます。", progressLabel: "セットアップの進行状況", notificationForeground: "スマホから新しい読み取り結果が届きました。",
-    setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
+    setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", pairVerificationTitle: "連携の確認", pairVerificationBody: "確認を完了すると、連携コードを作成します。", pairVerificationCancel: "キャンセル", pairVerificationFailed: "連携の確認を完了できませんでした。もう一度試してください。", pairSaveFailed: "新しい連携コードを保存できませんでした。もう一度試してください。", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
     pairCodeEyebrow: "スマホで入力するコード", pairCodeKicker: "スマホで入力してください", pairCodeTitle: "スマホアプリを開いてコードを入力", pairCodeBody: "入力後、この画面に確認フレーズが表示されます。", pairPhraseLabel: "確認フレーズ", pairConfirm: "このPCで確認する", pairRestart: "別のコードを作る", pairWaiting: "スマホアプリでコードを入力してください。", pairClaimed: "がコードを入力しました。確認フレーズを見比べてから確認してください。", pairComplete: "連携が完了しました。", pairExpired: "連携コードの有効期限が切れました。もう一度作成してください。", pairRevoked: "この連携は解除されました。もう一度連携してください。", pairExpiry: "残り {{time}}",
     inboxEyebrow: "PC連携", inboxTitle: "受信箱", inboxBody: "スマホから届いた内容を、ここで確認して開けます。", notificationEnable: "Web通知を有効にする", notificationEnabled: "Web通知は有効です", notificationReady: "このブラウザに届くようになりました。", notificationPreparing: "通知を準備しています…", notificationNeedPair: "先にスマホと連携してください。", notificationUnsupported: "このブラウザはWeb通知に対応していません。", notificationDenied: "通知は許可されませんでした。ブラウザ設定から許可できます。", notificationUnknown: "通知の状態を確認できませんでした。ページを再読み込みしてください。", pushUnavailable: "Web通知はまだ準備中です。管理者が通知設定を完了した後、もう一度試してください。", recentTitle: "最近の受信", connectionChecking: "接続を確認中", connectionNone: "未接続", connectionActive: "接続中 {{count}}台", emptyKicker: "準備完了", emptyTitle: "まだ受信はありません", emptyBody: "スマホでQRコード、バーコード、URL文字列を読み取るとここに届きます。", eventUrl: "リンク", eventText: "文字列", copy: "コピー", copied: "コピーしました", open: "開く",
     devicesEyebrow: "連携先", devicesTitle: "デバイス", devicesBody: "このPCに接続している端末と高速通知を管理します。", thisPcLabel: "このPC", thisBrowser: "このブラウザ", connectedDevices: "接続中のデバイス", noDevices: "連携すると、ここにスマホの名前が表示されます。", mobileConnected: "連携中のスマホ: {{mobile}}。通知と受信箱はこのページでまとめて管理します。", mobileConnector: "連携中のスマホ: {{mobile}}。Chrome拡張もこのPCの高速通知用に接続されています。", fastNotificationKicker: "Chrome拡張", fastNotificationTitle: "高速通知", connectorNone: "Chrome拡張を入れると、このPCへの高速通知に使えます。受信箱は増えません。", connectorFound: "Chrome拡張を検出しました。接続すると、追加の連携コードなしで高速通知を使えます。", connectorConnected: "Chrome拡張が高速通知コネクタとして接続済みです。通知を押すと、URLは直接開き、文字列はこの受信箱を開きます。", connectorConnecting: "Chrome拡張を接続しています…", connectorConnect: "Chrome拡張を接続", connectorDisconnect: "Chrome拡張を解除",
@@ -48,7 +48,7 @@ const messages = {
   },
   en: {
     navInbox: "Inbox", navDevices: "Devices", navSettings: "Settings", navMenu: "Main menu", railNote: "Open content scanned on your phone safely on this PC.", progressLabel: "Setup progress", notificationForeground: "A new scan result arrived from your phone.",
-    setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
+    setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", pairVerificationTitle: "Confirm pairing", pairVerificationBody: "Complete the check to create a pairing code.", pairVerificationCancel: "Cancel", pairVerificationFailed: "The check could not be completed. Please try again.", pairSaveFailed: "Could not save the new link code. Please try again.", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
     pairCodeEyebrow: "Enter this code on your phone", pairCodeKicker: "Use the phone app", pairCodeTitle: "Open the app and enter the code", pairCodeBody: "A confirmation phrase appears here after the code is entered.", pairPhraseLabel: "Confirmation phrase", pairConfirm: "Confirm on this PC", pairRestart: "Create another code", pairWaiting: "Enter the code in the phone app.", pairClaimed: " entered the code. Compare the confirmation phrase before confirming.", pairComplete: "Linking is complete.", pairExpired: "The link code expired. Create a new one.", pairRevoked: "This link was removed. Link again.", pairExpiry: "{{time}} remaining",
     inboxEyebrow: "PC link", inboxTitle: "Inbox", inboxBody: "Review and open content delivered from your phone.", notificationEnable: "Enable web notifications", notificationEnabled: "Web notifications enabled", notificationReady: "This browser can now receive notifications.", notificationPreparing: "Preparing notifications…", notificationNeedPair: "Link a phone first.", notificationUnsupported: "This browser does not support web notifications.", notificationDenied: "Notifications were not allowed. You can allow them in your browser settings.", notificationUnknown: "Could not check notification status. Reload this page.", pushUnavailable: "Web notifications are not ready yet. Ask the administrator to finish notification setup, then try again.", recentTitle: "Recent deliveries", connectionChecking: "Checking connection", connectionNone: "Not connected", connectionActive: "{{count}} connected", emptyKicker: "Ready", emptyTitle: "Nothing received yet", emptyBody: "QR codes, barcodes, and URL text scanned on the phone arrive here.", eventUrl: "Link", eventText: "Text", copy: "Copy", copied: "Copied", open: "Open",
     devicesEyebrow: "Connections", devicesTitle: "Devices", devicesBody: "Manage devices linked to this PC and fast notifications.", thisPcLabel: "This PC", thisBrowser: "This browser", connectedDevices: "Connected devices", noDevices: "A linked phone will appear here.", mobileConnected: "Linked phone: {{mobile}}. Manage notifications and the inbox on this page.", mobileConnector: "Linked phone: {{mobile}}. Chrome extension fast notifications are also connected.", fastNotificationKicker: "Chrome extension", fastNotificationTitle: "Fast notifications", connectorNone: "Install the Chrome extension to use fast notifications on this PC. It does not create another inbox.", connectorFound: "Chrome extension found. Connect it to use fast notifications without another link code.", connectorConnected: "The Chrome extension is connected for fast notifications. URLs open directly; text opens this inbox.", connectorConnecting: "Connecting the Chrome extension…", connectorConnect: "Connect Chrome extension", connectorDisconnect: "Disconnect Chrome extension",
@@ -137,11 +137,104 @@ function renderPairingPending() {
   }
 }
 
+type PairingWidget = {
+  render(target: HTMLElement, options: {
+    sitekey: string; action: string; theme: string; language: Locale; size: "compact";
+    callback(token: string): void; "error-callback"(): void; "expired-callback"(): void; "timeout-callback"(): void;
+  }): string;
+  remove(widgetId: string): void;
+};
+
+let widgetLoad: Promise<PairingWidget> | undefined;
+
+function loadPairingWidget(): Promise<PairingWidget> {
+  const provider = () => (window as Window & { turnstile?: PairingWidget }).turnstile;
+  const available = provider();
+  if (available) return Promise.resolve(available);
+  if (widgetLoad) return widgetLoad;
+  widgetLoad = new Promise<PairingWidget>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    const fail = () => {
+      window.clearTimeout(timeout);
+      script.remove();
+      reject(new Error(t("pairVerificationFailed")));
+    };
+    const timeout = window.setTimeout(fail, 10_000);
+    script.addEventListener("error", fail, { once: true });
+    script.addEventListener("load", () => {
+      const widget = provider();
+      if (!widget) return fail();
+      window.clearTimeout(timeout);
+      resolve(widget);
+    }, { once: true });
+    document.head.append(script);
+  }).catch(error => {
+    widgetLoad = undefined;
+    throw error;
+  });
+  return widgetLoad;
+}
+
+function verifyPairingInBrowser(siteKey: string): Promise<string> {
+  const dialog = document.querySelector<HTMLDialogElement>("#pairing-proof-dialog")!;
+  const container = $("#pairing-proof-widget");
+  const cancel = $("#pairing-proof-cancel");
+  return new Promise((resolve, reject) => {
+    let render: { widget: PairingWidget; id: string } | undefined;
+    let finished = false;
+    const settle = (token?: string, error?: unknown) => {
+      if (finished) return;
+      finished = true;
+      cancel.removeEventListener("click", cancelAttempt);
+      dialog.removeEventListener("cancel", onCancel);
+      try {
+        if (render) render.widget.remove(render.id);
+      } catch {
+        // Provider cleanup must not block closing the dialog or a retry.
+      }
+      container.replaceChildren();
+      dialog.close();
+      if (token) resolve(token);
+      else reject(error ?? new Error(t("pairVerificationFailed")));
+    };
+    const cancelAttempt = () => settle(undefined, new DOMException("", "AbortError"));
+    const onCancel = (event: Event) => { event.preventDefault(); cancelAttempt(); };
+    cancel.addEventListener("click", cancelAttempt);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.showModal();
+    void loadPairingWidget().then(widget => {
+      if (finished) return;
+      const id = widget.render(container, {
+        sitekey: siteKey, action: "qr_pairing", language: state.preferences.locale, size: "compact",
+        theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+        callback: token => settle(token),
+        "error-callback": () => settle(), "expired-callback": () => settle(), "timeout-callback": () => settle(),
+      });
+      if (finished) widget.remove(id);
+      else render = { widget, id };
+    }).catch(error => settle(undefined, error));
+  });
+}
+
+async function requestPairingCode(): Promise<Fields> {
+  const label = browserLabel();
+  try {
+    return await api("/api/v1/pairs", { method: "POST", body: { label } }) as Fields;
+  } catch (error) {
+    const reply = error as Partial<ApiError> | null;
+    if (reply?.status !== 428 || reply.code !== "pairing_proof_required" || !reply.siteKey) throw error;
+    const proof = await verifyPairingInBrowser(reply.siteKey);
+    return await api("/api/v1/pairs", { method: "POST", body: { label, proof } }) as Fields;
+  }
+}
+
 async function startPairing() {
   if (state.pairing) return;
   const action = state.credential ? $("#restart-pairing") : $("#start-pairing");
   const hadActionFocus = document.activeElement === action;
-  let failed = false;
+  let created = false;
   if (state.revocationFeedback) {
     state.revocationFeedback = null;
     setUnpairedFeedback(t("setupBody"));
@@ -150,25 +243,29 @@ async function startPairing() {
   state.pairingError = "";
   renderPairingPending();
   try {
-    const pair = await api("/api/v1/pairs", { method: "POST", body: { label: browserLabel() } }) as Fields;
+    const pair = await requestPairingCode();
     if (!isCanonicalPairCode(pair.code) || typeof pair.receiverId !== "string") throw new Error(t("unauthorized"));
-    const replacement = { ...pair, role: "web" };
-    sessionStorage.setItem(key, JSON.stringify(replacement));
+    const credential: CredentialFields = { ...pair, role: "web" };
+    try { sessionStorage.setItem(key, JSON.stringify(credential)); }
+    catch { throw new Error(t("pairSaveFailed")); }
     closeConnection();
     resetPairContext();
-    state.credential = replacement;
+    state.credential = credential;
     renderPairing();
+    created = true;
   } catch (error) {
-    failed = true;
-    if (!state.credential) setUnpairedFeedback(messageFor(error), true);
-    else {
-      state.pairingError = messageFor(error);
-      setPairStatus(state.pairingError, true);
+    if (!(error instanceof DOMException && error.name === "AbortError")) {
+      const retryMessage = messageFor(error);
+      if (!state.credential) setUnpairedFeedback(retryMessage, true);
+      else {
+        state.pairingError = retryMessage;
+        setPairStatus(retryMessage, true);
+      }
     }
   } finally {
     state.pairing = false;
     renderPairingPending();
-    if (hadActionFocus && failed && document.activeElement === document.body && !action.hidden) action.focus();
+    if (!created && hadActionFocus && document.activeElement === document.body && !action.closest("[hidden]")) action.focus();
   }
   await refreshPairing();
 }
@@ -710,8 +807,12 @@ async function api(path: string, options: ApiOptions = {}): Promise<unknown> {
   const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined });
   const data: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const code = (data as { error?: unknown } | null)?.error;
-    throw Object.assign(new Error(apiMessage(code) as string), { status: response.status, code });
+    const failure = data as { error?: unknown; siteKey?: unknown } | null;
+    const code = failure?.error;
+    const siteKey = typeof failure?.siteKey === "string" && failure.siteKey.length <= 128 ? failure.siteKey : undefined;
+    throw Object.assign(new Error(code === "pairing_proof_required" ? t("pairVerificationFailed") : apiMessage(code) as string), {
+      status: response.status, code, siteKey,
+    });
   }
   return data;
 }

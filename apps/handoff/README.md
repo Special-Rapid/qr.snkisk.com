@@ -29,6 +29,10 @@ npm run deploy:production
 
 `main` のみがこのコマンドを実行するWorkers Builds構成にします。非本番ブランチは本番D1へマイグレーションを適用してはいけません。
 
+### Pair admission recovery
+
+D1 retains a pending room initialization until the matching Durable Object receipt has been settled. The scheduled Worker retries the durable record without requiring the browser or phone to keep polling. It claims at most eight records per sweep, matches the slot generation and both receiver IDs, and leaves unresolved records available for a later retry. When `PAIR_ADMISSION_PROTOTYPE` is off, the scheduled handler does not query D1. Before deploying a schedule, verify the production trigger list so an existing trigger is not replaced unexpectedly. Verify scheduled recovery in the target environment before enabling admission.
+
 ## DNSと通知
 
 `qr.snkisk.com`には既存DNSレコードがあるため、このリポジトリはCustom Domainをまだ設定しません。最初のデプロイ後に現在のDNSの用途を確認してから接続します。
@@ -50,3 +54,9 @@ Webの編集元は [web/README.md](web/README.md) のTypeScriptです。`notific
 保存済みcredentialと応答中の連携コードは、API/WebSocketのURLを作る直前に大文字8文字のcanonical alphabetで検証する。人の入力用の正規化をここで使わず、不正なpathを別の有効コードへ解釈しない。API呼出しも既知の同一origin pathだけを許可する。受信イベントの「開く」は絶対HTTP/HTTPS URLを検証・正規化し、その文字列をクリック時まで保持する。確認フレーズは既存30語から棄却法で均等に選ぶ。これらはWorker側の権限確認・相互確認・期限・失効処理を置き換えない。
 
 連携コードの作成・再作成中は即座に待機状態を表示し、両入口を無効にして重複起動を防ぐ。待機中の言語・テーマ切替でも状態を保ち、成功・失敗のどちらでも操作可能な状態へ戻す。
+
+## Pairing storage limits
+
+D1 counts retained pairing and receiver rows, including revoked rows. Migration 0004 seeds both counts from the existing database and seeds capacity for 2,048 pairings and 4,096 receivers. The database counts both confirmation paths. Set both rows' `enforced` flags together only after the compatible Worker is deployed and the recorded counts match the actual counts with available capacity. To return to counting only, set both flags to zero; reverting the Worker alone does not remove database triggers. A failed allocation rolls back the complete confirmation batch; existing pairings, credentials, and delivery are preserved. Repeating confirmation of the same committed pairing consumes no additional capacity. Only deleting a row releases its corresponding capacity. Operational checks compare the budget counts with the actual table counts and watch for rejections. Do not use `INSERT OR REPLACE` for these tables.
+
+Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
