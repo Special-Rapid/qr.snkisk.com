@@ -67,12 +67,8 @@ export default function ImageScanScreen() {
         setError(true);
         return;
       }
-      if (process.env.EXPO_OS === 'ios') {
-        selectImageForScan({ kind: 'photo', uri });
-        router.replace('/');
-      } else {
-        router.replace({ pathname: '/', params: { imageUri: uri } });
-      }
+      selectImageForScan({ kind: 'photo', uri });
+      router.replace('/');
     } catch {
       setError(true);
     } finally {
