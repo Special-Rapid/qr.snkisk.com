@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
@@ -492,7 +493,10 @@ export class PairingRoom extends DurableObject<Env> {
       return current;
     });
     if (!attempt) return null;
-    const persisted = await this.persistPair(attempt);
+    const persisted = await this.persistPair(attempt).catch((error: unknown) => {
+      if (!pairStorageAtCapacity(error)) throw error;
+      return false;
+    });
     const finalized = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id) return { session: null, notify: false };
@@ -1585,7 +1589,11 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
   if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
-  const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS);
+  const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
+    .catch((error: unknown) => {
+      if (!pairStorageAtCapacity(error)) throw error;
+      return "unavailable" as const;
+    });
   if (result === "prepared" && slot.mobileId) {
     const identity: RoomInitialization = {
       code: slot.code, slotId: slot.id, generation: slot.generation, webId: slot.receiverId, mobileId: slot.mobileId,
