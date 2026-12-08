@@ -1213,7 +1213,8 @@ export default {
 function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pair: RegExpMatchArray | null): Response | null {
   switch (url.pathname) {
     case "/api/v1/pairs":
-      return null;
+      if (extensionOriginId(request)) return json({ error: "extension_pairing_removed" }, 410);
+      return checkPairingJsonRequest(request, url);
     case "/api/v1/connector-links/claim": {
       const extensionId = extensionOriginId(request);
       if (!extensionId) return json({ error: "unauthorized" }, 401);
@@ -1233,6 +1234,7 @@ function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pai
 
   switch (pair[2]) {
     case "claim":
+      return checkPairingJsonRequest(request, url);
     case "confirm":
     case "revoke":
       // Deployed mobile clients send their pairing credential in the JSON.
@@ -1251,6 +1253,16 @@ function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pai
     default:
       return json({ error: "not_found" }, 404);
   }
+}
+
+function checkPairingJsonRequest(request: Request, url: URL): Response | null {
+  const origin = request.headers.get("origin");
+  if (request.headers.get("sec-fetch-site") === "cross-site" || (origin !== null && origin !== url.origin)) {
+    return json({ error: "forbidden_origin" }, 403);
+  }
+
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  return mediaType === "application/json" ? null : json({ error: "unsupported_media_type" }, 415);
 }
 
 async function boundedHandoffRequest(request: Request): Promise<Request | Response> {
