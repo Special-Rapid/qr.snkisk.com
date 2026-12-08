@@ -29,6 +29,10 @@ npm run deploy:production
 
 `main` のみがこのコマンドを実行するWorkers Builds構成にします。非本番ブランチは本番D1へマイグレーションを適用してはいけません。
 
+### Pair admission recovery
+
+D1 retains a pending room initialization until the matching Durable Object receipt has been settled. The scheduled Worker retries the durable record without requiring the browser or phone to keep polling. It claims at most eight records per sweep, matches the slot generation and both receiver IDs, and leaves unresolved records available for a later retry. When `PAIR_ADMISSION_PROTOTYPE` is off, the scheduled handler does not query D1. Before deploying a schedule, verify the production trigger list so an existing trigger is not replaced unexpectedly. Verify scheduled recovery in the target environment before enabling admission.
+
 ## DNSと通知
 
 `qr.snkisk.com`には既存DNSレコードがあるため、このリポジトリはCustom Domainをまだ設定しません。最初のデプロイ後に現在のDNSの用途を確認してから接続します。

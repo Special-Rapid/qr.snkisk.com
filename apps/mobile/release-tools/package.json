@@ -6,7 +6,8 @@
     "test": "node --test"
   },
   "devDependencies": {
-    "eas-cli": "27.11.0"
+    "eas-cli": "27.11.0",
+    "mv": "file:./bunyan-log-move"
   },
   "overrides": {
     "eas-cli": {
@@ -33,6 +34,9 @@
     },
     "@oclif/core": {
       "minimatch": "11.0.10"
+    },
+    "bunyan@1.8.15": {
+      "mv": "$mv"
     }
   }
 }
