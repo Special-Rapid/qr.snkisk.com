@@ -23,6 +23,7 @@
     "wrangler": "^4.125.0"
   },
   "dependencies": {
+    "jose": "6.2.10",
     "web-push": "^3.6.7"
   },
   "overrides": {

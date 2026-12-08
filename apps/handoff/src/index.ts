@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { handleMobileReleaseAdmin, MOBILE_RELEASE_ADMIN_PATH, type MobileReleaseAdminEnv } from "./mobile-release-admin";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
@@ -10,9 +11,8 @@ import {
   requestReservedRoomRevocation, reservePendingWebPair, settleRoomInitialization, type AdmissionSlot, type AdmissionSlotLookup, type RoomInitialization,
 } from "./pair-admission";
 
-type Env = {
+type Env = MobileReleaseAdminEnv & {
   ASSETS: Fetcher;
-  DB: D1Database;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
   APPROVED_CHROME_EXTENSION_ID?: string;
   CONNECTOR_RUNTIME_V2?: string;
@@ -1000,6 +1000,9 @@ export default {
 
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === MOBILE_RELEASE_ADMIN_PATH) {
+      return handleMobileReleaseAdmin(request, env, json, boundedHandoffRequest);
+    }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
 
