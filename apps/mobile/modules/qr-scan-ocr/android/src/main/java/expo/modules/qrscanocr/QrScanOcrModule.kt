@@ -2,9 +2,11 @@ package expo.modules.qrscanocr
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import java.io.ByteArrayOutputStream
 import java.io.File
 import android.graphics.Matrix
 import android.net.Uri
+import android.util.Base64
 import androidx.exifinterface.media.ExifInterface
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.barcode.BarcodeScanning
@@ -14,6 +16,13 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+
+private const val MAX_IMAGE_BYTES = 24L * 1024 * 1024
+private const val MAX_IMAGE_PIXELS = 32_000_000L
+private const val MAX_IMAGE_DIMENSION = 8192
+private const val MAX_DECODE_DIMENSION = 2048
+private const val MAX_DECODE_PIXELS = 2048L * 2048
+private const val MAX_PREVIEW_BYTES = 3 * 1024 * 1024
 
 class QrScanOcrModule : Module() {
   override fun definition() = ModuleDefinition {
@@ -38,6 +47,7 @@ class QrScanOcrModule : Module() {
               }
             }
             recognizer.close()
+            bitmap.recycle()
             promise.resolve(mapOf(
               "blocks" to lines,
               "width" to image.width,
@@ -46,6 +56,7 @@ class QrScanOcrModule : Module() {
           }
           .addOnFailureListener { error ->
             recognizer.close()
+            bitmap.recycle()
             promise.reject("OCR_RECOGNITION_FAILED", error.message ?: "Text recognition failed.", error)
           }
       } catch (error: Exception) {
@@ -88,12 +99,17 @@ class QrScanOcrModule : Module() {
                   )
                 }
               } ?: emptyList()
-              promise.resolve(mapOf("blocks" to blocks, "barcodes" to barcodes, "width" to image.width, "height" to image.height))
+              val previewUri = if (blocks.isNotEmpty() || barcodes.isNotEmpty()) boundedPreview(bitmap) else null
+              promise.resolve(mapOf(
+                "blocks" to blocks, "barcodes" to barcodes,
+                "width" to image.width, "height" to image.height, "previewUri" to previewUri
+              ))
             } catch (error: Exception) {
               promise.reject("SHARED_IMAGE_RECOGNITION_FAILED", error.message ?: "The shared image could not be recognized.", error)
             } finally {
               textRecognizer.close()
               barcodeScanner.close()
+              bitmap.recycle()
             }
           }
       } catch (error: Exception) {
@@ -114,16 +130,64 @@ class QrScanOcrModule : Module() {
 
   }
 
+  private fun boundedPreview(bitmap: Bitmap): String {
+    val encoded = ByteArrayOutputStream()
+    require(bitmap.compress(Bitmap.CompressFormat.JPEG, 82, encoded) && encoded.size() in 1..MAX_PREVIEW_BYTES) {
+      "The image preview is unavailable"
+    }
+    return "data:image/jpeg;base64," + Base64.encodeToString(encoded.toByteArray(), Base64.NO_WRAP)
+  }
+
   private fun loadUprightBitmap(uri: Uri): Bitmap {
+    val context = appContext.reactContext ?: throw IllegalStateException("The app context is unavailable")
+    require(uri.scheme == "file" && uri.authority.isNullOrEmpty()) { "A local image is required" }
     val path = uri.path ?: throw IllegalArgumentException("The captured image path is unavailable")
-    require(File(path).length() in 1L..(24L * 1024 * 1024)) { "The captured image is too large or unavailable" }
+    val cache = context.cacheDir.canonicalFile
+    val original = File(path).canonicalFile
+    require(original.path.startsWith(cache.path + File.separator) && original.isFile &&
+      original.length() in 1L..MAX_IMAGE_BYTES) { "The captured image is too large or unavailable" }
+
+    val snapshot = File.createTempFile("qr-input-", ".img", cache)
+    try {
+      original.inputStream().buffered().use { input ->
+        snapshot.outputStream().buffered().use { output ->
+          val buffer = ByteArray(16 * 1024)
+          var total = 0L
+          while (true) {
+            val count = input.read(buffer)
+            if (count == -1) break
+            total += count
+            require(total <= MAX_IMAGE_BYTES) { "The captured image is too large" }
+            output.write(buffer, 0, count)
+          }
+          require(total > 0) { "The captured image is unavailable" }
+        }
+      }
+      return decodeUprightBitmap(snapshot)
+    } finally {
+      snapshot.delete()
+    }
+  }
+
+  private fun decodeUprightBitmap(file: File): Bitmap {
+    val path = file.path
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(path, bounds)
-    require(bounds.outWidth > 0 && bounds.outHeight > 0 && bounds.outWidth.toLong() * bounds.outHeight <= 32_000_000L) {
-      "The captured image dimensions are unsupported"
-    }
-    val source = BitmapFactory.decodeFile(path) ?: throw IllegalArgumentException("The captured image could not be read")
+    val width = bounds.outWidth
+    val height = bounds.outHeight
+    require(width in 1..MAX_IMAGE_DIMENSION && height in 1..MAX_IMAGE_DIMENSION &&
+      width.toLong() * height <= MAX_IMAGE_PIXELS) { "The captured image dimensions are unsupported" }
+
+    var sample = 1
+    while ((maxOf(width, height) + sample - 1) / sample > MAX_DECODE_DIMENSION) sample *= 2
     val orientation = ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    val source = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+      ?: throw IllegalArgumentException("The captured image could not be read")
+    if (source.width > MAX_DECODE_DIMENSION || source.height > MAX_DECODE_DIMENSION ||
+      source.width.toLong() * source.height > MAX_DECODE_PIXELS) {
+      source.recycle()
+      throw IllegalArgumentException("The decoded image dimensions are unsupported")
+    }
     val matrix = Matrix()
     when (orientation) {
       ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
@@ -140,6 +204,14 @@ class QrScanOcrModule : Module() {
       }
       ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(-90f)
     }
-    return if (matrix.isIdentity) source else Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    if (matrix.isIdentity) return source
+    try {
+      val upright = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+      if (upright !== source) source.recycle()
+      return upright
+    } catch (error: RuntimeException) {
+      source.recycle()
+      throw error
+    }
   }
 }
