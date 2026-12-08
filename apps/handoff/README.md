@@ -54,3 +54,9 @@ Webの編集元は [web/README.md](web/README.md) のTypeScriptです。`notific
 保存済みcredentialと応答中の連携コードは、API/WebSocketのURLを作る直前に大文字8文字のcanonical alphabetで検証する。人の入力用の正規化をここで使わず、不正なpathを別の有効コードへ解釈しない。API呼出しも既知の同一origin pathだけを許可する。受信イベントの「開く」は絶対HTTP/HTTPS URLを検証・正規化し、その文字列をクリック時まで保持する。確認フレーズは既存30語から棄却法で均等に選ぶ。これらはWorker側の権限確認・相互確認・期限・失効処理を置き換えない。
 
 連携コードの作成・再作成中は即座に待機状態を表示し、両入口を無効にして重複起動を防ぐ。待機中の言語・テーマ切替でも状態を保ち、成功・失敗のどちらでも操作可能な状態へ戻す。
+
+## Web inbox connection budgets
+
+Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.
+
+The one-minute Worker schedule starts retiring leases after 15 minutes and processes at most 24 at a time. It releases a lease when the matching socket is closed or absent after its pending admission has been invalidated. A closing socket still consumes capacity. Apply the lease schema before deploying the Worker. The first request, alarm, or message on an older room closes pre-budget sockets. Verify older room convergence separately before treating the numerical ceiling as covering pre-deployment connections.
