@@ -39,14 +39,13 @@ function markerPosition(candidate: ScanCandidate, frame: CapturedFrame | null, v
 }
 
 export default function ScannerScreen() {
-  const route = useLocalSearchParams<{ captureError?: string; imageUri?: string; shareToken?: string }>();
+  const route = useLocalSearchParams<{ captureError?: string; shareToken?: string }>();
   const [localImage, setLocalImage] = useState<LocalImageSelection | null>(null);
   const isIos = process.env.EXPO_OS === 'ios';
   const captureError = process.env.EXPO_OS === 'android' ? route.captureError : undefined;
   const shareToken = process.env.EXPO_OS === 'android' ? route.shareToken
     : localImage?.kind === 'shared' ? localImage.token : undefined;
-  const selectedPhotoUri = localImage?.kind === 'photo' ? localImage.uri : undefined;
-  const imageUri = isIos ? selectedPhotoUri : route.imageUri;
+  const imageUri = localImage?.kind === 'photo' ? localImage.uri : undefined;
   const { resolvedTheme, locale } = usePreferences();
   const isDark = resolvedTheme === 'dark';
   const t = useMemo(() => getStrings(locale), [locale]);
@@ -228,7 +227,6 @@ export default function ScannerScreen() {
   }, [freezePreview, candidatePickNotice]);
 
   useFocusEffect(useCallback(() => {
-    if (process.env.EXPO_OS !== 'ios') return;
     const selected = takeImageForScan();
     if (selected) setLocalImage(selected);
   }, []));
@@ -266,7 +264,6 @@ export default function ScannerScreen() {
       try {
         const uri = token ? await consumeSharedImage(token) : selectedImageUri;
         if (!active || generation !== scanGeneration.current) return;
-        if (process.env.EXPO_OS !== 'ios') setSharedImageUri(uri);
         const recognition = await recognizeSharedImage(uri);
         if (!active || generation !== scanGeneration.current) return;
         const nextCandidates = dedupeCandidates([
@@ -280,10 +277,8 @@ export default function ScannerScreen() {
           scanLocked.current = false;
           return;
         }
-        if (process.env.EXPO_OS === 'ios') {
-          if (!recognition.previewUri) throw new Error('SHARED_IMAGE_PREVIEW_UNAVAILABLE');
-          setSharedImageUri(recognition.previewUri);
-        }
+        if (!recognition.previewUri) throw new Error('SHARED_IMAGE_PREVIEW_UNAVAILABLE');
+        setSharedImageUri(recognition.previewUri);
         setSharedImageState('idle');
         retainedForSelection = await beginPicker(nextCandidates, { width: recognition.width, height: recognition.height }, generation);
         if (token && process.env.EXPO_OS === 'ios') {
