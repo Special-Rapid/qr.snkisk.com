@@ -6,6 +6,8 @@ declare namespace Cloudflare {
     CONNECTOR_RUNTIME_V2: string;
     PAIR_CREATION_PAUSED?: string;
     PAIR_ADMISSION_PROTOTYPE?: string;
+    PAIR_COLLECTION_ENABLED?: string;
+    PAIR_REQUIRE_ATTEMPT_ID?: string;
     PAIR_DO: DurableObjectNamespace<import('../src/index').PairingRoom>;
   }
 }

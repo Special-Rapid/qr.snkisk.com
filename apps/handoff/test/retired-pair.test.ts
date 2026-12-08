@@ -2,10 +2,11 @@ import { env, SELF } from "cloudflare:test";
 import { expect, it } from "vitest";
 import receiversMigration from "../migrations/0001_receivers_and_pairs.sql?raw";
 import admissionMigration from "../migrations/0003_pair_admission_slots.sql?raw";
+import receiptsMigration from "../migrations/0007_retired_pair_receipts.sql?raw";
 import { hashToken } from "../src/protocol";
 
 it("preserves a settled revocation response after the room has gone", async () => {
-  for (const migration of [receiversMigration, admissionMigration]) {
+  for (const migration of [receiversMigration, admissionMigration, receiptsMigration]) {
     const statements = migration.replace(/^--.*$/gm, "").split(";").map(sql => sql.trim()).filter(Boolean);
     await env.DB.batch(statements.map(sql => env.DB.prepare(sql)));
   }

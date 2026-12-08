@@ -62,3 +62,9 @@ D1 counts retained pairing and receiver rows, including revoked rows. Migration 
 Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
 
 The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
+
+### Retired pair collection
+
+Apply migration 0007 before deploying the Worker. It creates a receipt table and a retry marker without changing the state of existing links. Collection starts disabled. Existing revoked pairs become eligible after 30 days. The Worker checks the exact room generation and waits for its connections to close. D1 removes eligible rows in one transaction and keeps a terminal receipt for up to seven days. The receipt table holds at most 2,048 rows. A full receipt table delays collection. Mobile registrations are preserved.
+
+Before activation, verify that the compatible app has been distributed, required-update control is proven, and older Worker and Durable Object deployments have converged. Keep reserved admission enabled. Enable `PAIR_REQUIRE_ATTEMPT_ID` first and check ordinary confirmation and disconnect flows before enabling `PAIR_COLLECTION_ENABLED`. To pause collection, remove `PAIR_COLLECTION_ENABLED` and retain attempt-ID enforcement. Both allocation routes keep a code unavailable while its receipt remains.
