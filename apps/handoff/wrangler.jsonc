@@ -12,6 +12,9 @@
   "vars": {
     "CONNECTOR_RUNTIME_V2": "disabled"
   },
+  "triggers": {
+    "crons": ["* * * * *"]
+  },
   "workers_dev": false,
   "preview_urls": false,
   "assets": {

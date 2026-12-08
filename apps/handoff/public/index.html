@@ -9,7 +9,7 @@
     <link rel="canonical" href="https://qr.snkisk.com/">
     <link rel="alternate" type="text/plain" title="QR Scan site guide" href="https://qr.snkisk.com/llms.txt">
     <link rel="icon" type="image/png" href="https://images.snkisk.com/QRCodeExtension/5da0d8c6-eee4-47a8-9ddb-00dbc048703a.png">
-    <link rel="stylesheet" href="/app.css?v=20260906-responsive">
+    <link rel="stylesheet" href="/app.css?v=pairing-proof">
   </head>
   <body>
     <div class="app-shell">
@@ -111,6 +111,12 @@
       </main>
     </div>
     <template id="event-template"><li class="event"><div class="event-main"><p class="event-kind"></p><strong class="event-host"></strong><code class="event-value"></code><time class="event-time"></time></div><div class="event-actions"><button class="copy-event quiet-button" type="button">コピー</button><button class="open-event primary-button" type="button">開く</button></div></li></template>
-    <script type="module" src="/app.js"></script>
+    <dialog id="pairing-proof-dialog" aria-labelledby="pairing-proof-title" aria-describedby="pairing-proof-description">
+      <h2 id="pairing-proof-title" data-i18n="pairVerificationTitle">連携の確認</h2>
+      <p id="pairing-proof-description" data-i18n="pairVerificationBody">確認を完了すると、連携コードを作成します。</p>
+      <div id="pairing-proof-widget"></div>
+      <button id="pairing-proof-cancel" class="quiet-button" type="button" data-i18n="pairVerificationCancel" autofocus>キャンセル</button>
+    </dialog>
+    <script type="module" src="/app.js?v=pairing-proof"></script>
   </body>
 </html>
