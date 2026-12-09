@@ -4,11 +4,12 @@ import receivers from "../migrations/0001_receivers_and_pairs.sql?raw";
 import channels from "../migrations/0002_delivery_channels.sql?raw";
 import admission from "../migrations/0003_pair_admission_slots.sql?raw";
 import budgets from "../migrations/0004_pair_storage_budgets.sql?raw";
+import socketLeases from "../migrations/0005_web_socket_leases.sql?raw";
 import receipts from "../migrations/0007_retired_pair_receipts.sql?raw";
 import { claimPairCollection, collectRetiredPair, expireRetiredPairReceipts, retiredPairCandidates } from "../src/pair-collection";
 
 beforeAll(async () => {
-  for (const migration of [receivers, channels, admission, receipts]) {
+  for (const migration of [receivers, channels, admission, socketLeases, receipts]) {
     const statements = migration.replace(/^--.*$/gm, "").split(";").map(sql => sql.trim()).filter(Boolean);
     await env.DB.batch(statements.map(sql => env.DB.prepare(sql)));
   }
@@ -18,6 +19,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await env.DB.exec([
     "DELETE FROM retired_pair_receipts;",
+    "DELETE FROM web_socket_leases;",
     "DELETE FROM pair_admission_room_initializations;",
     "DELETE FROM pair_admission_slots;",
     "DELETE FROM connector_link_tokens;",
@@ -43,6 +45,10 @@ it("recovers an exact revoked pair and its Web receiver without losing another l
   ]);
   expect((await retiredPairCandidates(env.DB, 1, 20)).results).toEqual([]);
   expect((await retiredPairCandidates(env.DB, 2, 20)).results).toEqual([retired]);
+  await env.DB.prepare("INSERT INTO web_socket_leases (id, code, receiver_id, source_key, retire_at) VALUES ('lease', 'retired', 'retired-pc', 'fixture-source', 50)").run();
+  expect((await retiredPairCandidates(env.DB, 2, 20)).results).toEqual([]);
+  await expect(collectRetiredPair(env.DB, retired, 100)).resolves.toBe(false);
+  await env.DB.prepare("DELETE FROM web_socket_leases WHERE id = 'lease'").run();
   const claims = await Promise.all([
     claimPairCollection(env.DB, retired, 20, 25),
     claimPairCollection(env.DB, retired, 20, 25),

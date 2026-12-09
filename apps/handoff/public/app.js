@@ -23,7 +23,7 @@ const messages = {
     }
 };
 const state = {
-    pairing: false, pairingError: "", pairEpoch: 0, localRevocation: null, revocationFeedback: null, credential: loadCredential(), socket: null, poll: null, events: new Map(),
+    pairing: false, pairingError: "", pairEpoch: 0, localRevocation: null, revocationFeedback: null, credential: loadCredential(), socket: null, poll: null, socketRetryTimer: null, socketRetryDelay: 2000, events: new Map(),
     connectorRequest: 0, connectorStatusSequence: 0, appliedConnectorStatusSequence: 0, extensionId: null, connector: null, connectorError: "", pendingAcks: new Map(),
     preferences: loadPreferences(), activeView: "inbox", notification: { enabled: false, statusKey: "", status: "", isError: false, supported: true }
 };
@@ -360,7 +360,7 @@ async function loadEvents(pair = activePair()) {
     }));
 }
 function openSocket(pair = activePair()) {
-    if (!pair || !isActivePair(pair) || state.socket)
+    if (!pair || !isActivePair(pair) || state.socket || state.socketRetryTimer !== null)
         return;
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}${pairPath(pair.code, "ws")}`);
@@ -383,19 +383,35 @@ function openSocket(pair = activePair()) {
         if (data.type === "revoked")
             observeRevocation(`${data.by} ${t("pairRevoked")}`);
     });
-    socket.addEventListener("open", () => { if (ownsSocket())
-        void loadEvents(pair); });
+    socket.addEventListener("open", () => {
+        if (!ownsSocket())
+            return;
+        state.socketRetryDelay = 2000;
+        void loadEvents(pair).catch(() => { });
+    });
     socket.addEventListener("close", () => {
         if (!ownsSocket())
             return;
         state.socket = null;
-        window.setTimeout(() => openSocket(pair), 2000);
+        const delay = state.socketRetryDelay;
+        state.socketRetryDelay = Math.min(30_000, delay * 2);
+        state.socketRetryTimer = window.setTimeout(() => {
+            state.socketRetryTimer = null;
+            if (!isActivePair(pair))
+                return;
+            void loadEvents(pair).catch(() => { });
+            openSocket(pair);
+        }, delay + Math.floor(Math.random() * delay / 4));
     });
 }
 function closeConnection() {
     if (state.poll !== null)
         window.clearTimeout(state.poll);
     state.poll = null;
+    if (state.socketRetryTimer !== null)
+        window.clearTimeout(state.socketRetryTimer);
+    state.socketRetryTimer = null;
+    state.socketRetryDelay = 2000;
     const socket = state.socket;
     state.socket = null;
     socket?.close();

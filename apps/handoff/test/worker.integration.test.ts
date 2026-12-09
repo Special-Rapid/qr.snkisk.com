@@ -1,5 +1,6 @@
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
 
@@ -19,10 +20,15 @@ const schema = `
   CREATE UNIQUE INDEX IF NOT EXISTS active_connector ON receiver_connectors(receiver_id, extension_id) WHERE revoked_at IS NULL;
 `;
 
+beforeAll(async () => {
+  const statements = socketLeaseMigration.split(";").map(statement => statement.trim()).filter(Boolean);
+  await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+});
+
 beforeEach(async () => {
   await env.DB.exec(schema);
-  await env.DB.exec('DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
-  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown']) {
+  await env.DB.exec('DELETE FROM web_socket_leases; DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
+  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown', `rate:web-socket:source:${await hashToken('unknown')}`]) {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
       await state.storage.delete('attempts');
@@ -914,6 +920,36 @@ describe('handoff Worker integration', () => {
     expect(socketResponse.status).toBe(101);
     expect(socketResponse.webSocket).not.toBeNull();
     socketResponse.webSocket!.accept();
+
+    const otherTabs = await Promise.all(Array.from({ length: 3 }, () =>
+      api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } }),
+    ));
+    for (const tab of otherTabs) {
+      expect(tab.status).toBe(101);
+      tab.webSocket!.accept();
+    }
+    const waitForSlot = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(waitForSlot.status).toBe(429);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total')).toBe(4);
+    for (const tab of otherTabs) tab.webSocket!.close(1000);
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
+    const mainLease = await env.DB.prepare('SELECT id FROM web_socket_leases WHERE code = ?').bind(web.code).first('id');
+    const replacement = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(replacement.status).toBe(101);
+    replacement.webSocket!.accept();
+    const retired = new Promise<CloseEvent>(resolve => replacement.webSocket!.addEventListener('close', resolve, { once: true }));
+    const now = Date.now();
+    await env.DB.prepare('UPDATE web_socket_leases SET retire_at = ? WHERE code = ? AND id <> ?')
+      .bind(now - 1, web.code, mainLease).run();
+    await worker.scheduled(createScheduledController({ cron: '* * * * *', scheduledTime: now }), env);
+    await expect(retired).resolves.toMatchObject({ code: 1001 });
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
 
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ receiverId: mobile.receiverId, data: 'example.com/from-phone' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);

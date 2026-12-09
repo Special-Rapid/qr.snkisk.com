@@ -12,3 +12,8 @@ export function assertPairAttempt(expected: string | undefined, received: unknow
   }
   throw new Error('pair_attempt_unverified');
 }
+
+export function isUnavailableMobileIdentity(error: unknown): boolean {
+  return error instanceof Error && 'status' in error && error.status === 401
+    && 'code' in error && error.code === 'unauthorized';
+}

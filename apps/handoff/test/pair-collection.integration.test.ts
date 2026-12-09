@@ -3,12 +3,13 @@ import { expect, it } from "vitest";
 import receivers from "../migrations/0001_receivers_and_pairs.sql?raw";
 import channels from "../migrations/0002_delivery_channels.sql?raw";
 import admission from "../migrations/0003_pair_admission_slots.sql?raw";
+import socketLeases from "../migrations/0005_web_socket_leases.sql?raw";
 import receipts from "../migrations/0007_retired_pair_receipts.sql?raw";
 import worker from "../src/index";
 import { hashToken } from "../src/protocol";
 
 it.skipIf(env.PAIR_COLLECTION_ENABLED !== "true")("collects only the closed generation and preserves its terminal response", async () => {
-  for (const migration of [receivers, channels, admission, receipts]) {
+  for (const migration of [receivers, channels, admission, socketLeases, receipts]) {
     const statements = migration.replace(/^--.*$/gm, "").split(";").map(sql => sql.trim()).filter(Boolean);
     await env.DB.batch(statements.map(sql => env.DB.prepare(sql)));
   }
