@@ -21,7 +21,7 @@ describe("handoff delivery", () => {
         return { headers: { TTL: "60" }, body: Buffer.from("fixture") };
       }
     } as never, async (_request, init) => {
-      expect(init).toMatchObject({ method: "POST", redirect: "error", signal: expect.any(AbortSignal) });
+      expect(init).toMatchObject({ method: "POST", redirect: "manual", signal: expect.any(AbortSignal) });
       return new Response(null, { status: 201 });
     });
     await expect(send(extension, config, "event-1", "AB2CDE3F", 60_000)).resolves.toEqual({ sent: true });
@@ -35,7 +35,7 @@ describe("handoff delivery", () => {
     const receiver = webpush.generateVAPIDKeys();
     const send = createHandoffPushSender(webpush, async (endpoint, init) => {
       expect(endpoint).toBe(extension.endpoint);
-      expect(init?.redirect).toBe("error");
+      expect(new Request(endpoint, init).redirect).toBe("manual");
       expect(new Headers(init?.headers).get("content-encoding")).toBe("aes128gcm");
       expect(init?.body).toBeInstanceOf(Uint8Array);
       return new Response(null, { status: 201 });
@@ -45,6 +45,14 @@ describe("handoff delivery", () => {
       p256dh: receiver.publicKey,
       auth: Buffer.alloc(16, 1).toString("base64url")
     }, { ...vapid, subject: config.subject }, "event-2", "AB2CDE3F")).resolves.toEqual({ sent: true });
+  });
+
+  it("rejects a redirect without expiring the Push subscription", async () => {
+    const send = createHandoffPushSender({
+      generateRequestDetails() { return { headers: {}, body: null }; }
+    } as never, async () => Response.redirect("https://redirect-target.example.test/", 307));
+    await expect(send(extension, config, "event-1", "AB2CDE3F"))
+      .resolves.toEqual({ sent: false, expired: false });
   });
 
   it("marks an HTTP 410 Push subscription as expired", async () => {
