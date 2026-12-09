@@ -93,16 +93,11 @@ export async function savePairedMobileIdentity(credential: PairCredential) {
 export async function sendHandoff(data: string): Promise<HandoffReceipt> {
   const identity = await loadMobileIdentity();
   if (!identity) throw apiError('not_paired');
-  try {
-    return await request('/api/v1/handoffs', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${identity.token}` },
-      body: { data },
-    });
-  } catch (error) {
-    if (error instanceof Error && (error as ApiError).code === 'unauthorized') await clearMobileIdentity();
-    throw error;
-  }
+  return request('/api/v1/handoffs', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${identity.token}` },
+    body: { data },
+  });
 }
 
 export async function getHandoffReceipt(handoffs: HandoffTarget[]): Promise<HandoffReceipt> {
@@ -129,14 +124,13 @@ export async function revokePair(credential: PairCredential) {
 }
 
 export function loadMobileIdentity() {
-  return SecureStore.getItemAsync(MOBILE_IDENTITY_KEY).then(async (value) => {
+  return SecureStore.getItemAsync(MOBILE_IDENTITY_KEY).then((value) => {
     if (!value) return null;
     try {
       const parsed = JSON.parse(value) as Partial<MobileIdentity>;
       if (typeof parsed.receiverId === 'string' && typeof parsed.token === 'string') return { receiverId: parsed.receiverId, token: parsed.token, label: typeof parsed.label === 'string' ? parsed.label : 'このスマホ' };
       throw new Error('invalid_identity');
     } catch {
-      await SecureStore.deleteItemAsync(MOBILE_IDENTITY_KEY);
       return null;
     }
   });
@@ -156,16 +150,24 @@ export async function refreshMobileIdentityLabel(identity: MobileIdentity) {
     body: { label },
   });
   const updated = { ...identity, label };
-  await saveMobileIdentity(updated);
-  return updated;
+  return writeMobileIdentity(async () => {
+    const current = await loadMobileIdentity();
+    if (current?.receiverId !== identity.receiverId || current.token !== identity.token) return identity;
+    await SecureStore.setItemAsync(MOBILE_IDENTITY_KEY, JSON.stringify(updated));
+    return updated;
+  });
 }
 
-export function clearMobileIdentity() {
-  return SecureStore.deleteItemAsync(MOBILE_IDENTITY_KEY);
+let mobileIdentityWrite = Promise.resolve();
+
+function writeMobileIdentity<T>(write: () => Promise<T>): Promise<T> {
+  const pending = mobileIdentityWrite.then(write);
+  mobileIdentityWrite = pending.then(() => undefined, () => undefined);
+  return pending;
 }
 
-async function saveMobileIdentity(identity: MobileIdentity) {
-  await SecureStore.setItemAsync(MOBILE_IDENTITY_KEY, JSON.stringify(identity));
+function saveMobileIdentity(identity: MobileIdentity) {
+  return writeMobileIdentity(() => SecureStore.setItemAsync(MOBILE_IDENTITY_KEY, JSON.stringify(identity)));
 }
 
 async function request(path: string, options: { method?: string; headers?: Record<string, string>; body?: object } = {}) {
