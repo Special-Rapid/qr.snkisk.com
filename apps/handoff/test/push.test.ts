@@ -1,18 +1,12 @@
 import { describe, expect, it } from "vitest";
 import * as webpush from "web-push";
-import { createHandoffPushSender, deliverHandoffPush, handoffDeliveryRoute, type DeliveryChannel } from "../src/push";
+import { createHandoffPushSender, deliverHandoffPush, type DeliveryChannel } from "../src/push";
 
 const config = { publicKey: "public", privateKey: "private", subject: "mailto:qr@example.test" };
 const extension: DeliveryChannel = { id: "extension", endpoint: "https://fcm.googleapis.com/fcm/send/extension", p256dh: "p256dh", auth: "auth", kind: "extension_push", updated_at: 1 };
 const web: DeliveryChannel = { id: "web", endpoint: "https://fcm.googleapis.com/fcm/send/web", p256dh: "p256dh", auth: "auth", kind: "web_push", updated_at: 2 };
 
 describe("handoff delivery", () => {
-  it("routes a handoff to the web socket, then connector socket, before Push", () => {
-    expect(handoffDeliveryRoute({ web: 1, connector: 1 })).toBe("web");
-    expect(handoffDeliveryRoute({ web: 0, connector: 1 })).toBe("connector");
-    expect(handoffDeliveryRoute({ web: 0, connector: 0 })).toBe("push");
-  });
-
   it("sends the handoff expiry with high urgency and VAPID details", async () => {
     const calls: unknown[][] = [];
     const send = createHandoffPushSender({

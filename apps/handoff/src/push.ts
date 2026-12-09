@@ -35,12 +35,6 @@ export function canSendPush(config: VapidConfig) {
   return Boolean(config.publicKey && config.privateKey && config.subject);
 }
 
-export function handoffDeliveryRoute(webSockets: { web: number; connector: number }) {
-  if (webSockets.web > 0) return "web" as const;
-  if (webSockets.connector > 0) return "connector" as const;
-  return "push" as const;
-}
-
 export async function deliverHandoffPush(
   channels: DeliveryChannel[],
   send: (channel: DeliveryChannel, deadline: number) => Promise<PushResult>,

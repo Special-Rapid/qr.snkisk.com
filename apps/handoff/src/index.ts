@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { handleMobileReleaseAdmin, MOBILE_RELEASE_ADMIN_PATH, type MobileReleaseAdminEnv } from "./mobile-release-admin";
+import { evaluateMobileRelease } from "./mobile-release-policy";
+import { readMobileReleasePolicy } from "./mobile-release-policy-store";
 import { claimPairCollection, collectRetiredPair, expireRetiredPairReceipts, retiredPairCandidates } from "./pair-collection";
 import { expireIdleMobileEnrollments } from "./mobile-enrollment-retention";
 import { retiredPairForCredential } from "./retired-pair";
@@ -7,7 +10,7 @@ import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
 import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
-import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
+import { approvedPushEndpoint, deliverHandoffPush, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
 import {
   claimAdmissionSlot, claimRoomReconciliations, clearRetiredAdmissionSlots, confirmAdmissionSlot,
@@ -15,10 +18,10 @@ import {
   requestReservedRoomRevocation, reservePendingWebPair, settleRoomInitialization, type AdmissionSlot, type AdmissionSlotLookup, type RoomInitialization,
 } from "./pair-admission";
 
-type Env = {
+type Env = MobileReleaseAdminEnv & {
   ASSETS: Fetcher;
-  DB: D1Database;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
+  MOBILE_RELEASE_CONTROL_ENABLED?: string;
   APPROVED_CHROME_EXTENSION_ID?: string;
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;
@@ -139,6 +142,28 @@ function pairingCreationPaused(env: Env): boolean {
 
 function pairingCreationUnavailable() {
   return json({ error: "try_again" }, 503);
+}
+
+async function mobileReleaseDecision(env: Env) {
+  if (env.MOBILE_RELEASE_CONTROL_ENABLED !== "true") return { status: "allowed", revision: null } as const;
+  try {
+    return evaluateMobileRelease(await readMobileReleasePolicy(env.DB), null, Date.now());
+  } catch {
+    return { status: "mobile_release_policy_unavailable" } as const;
+  }
+}
+
+type MobileReleaseDecision = Awaited<ReturnType<typeof mobileReleaseDecision>>;
+
+function mobileReleaseDenial(policy: Exclude<MobileReleaseDecision, { status: "allowed" }>): Response {
+  return json({ error: policy.status, ...("revision" in policy ? { revision: policy.revision } : {}) },
+    policy.status === "mobile_update_required" ? 403 : 503);
+}
+
+async function rejectMobileRelease(env: Env): Promise<Response | null> {
+  if (env.MOBILE_RELEASE_CONTROL_ENABLED !== "true") return null;
+  const policy = await mobileReleaseDecision(env);
+  return policy.status === "allowed" ? null : mobileReleaseDenial(policy);
 }
 
 export class PairingRoom extends DurableObject<Env> {
@@ -499,6 +524,10 @@ export class PairingRoom extends DurableObject<Env> {
     if (!stored) return json({ error: "not_found" }, 404);
     const authenticated = await this.authorizeSessionReceiver(stored, body);
     if (!authenticated) return json({ error: "unauthorized" }, 401);
+    if (body.role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
     if (attemptDoesNotMatch(this.env, body.attemptId, stored.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
@@ -607,6 +636,10 @@ export class PairingRoom extends DurableObject<Env> {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
     const receiver = role === "web" ? session.web : role === "mobile" ? session.mobile : undefined;
     if (!receiver || receiver.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+    if (role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
     const attemptId = request.headers.get("x-qr-pair-attempt");
     if (attemptId !== null && attemptId !== session.web.id) return json({ error: "pair_attempt_changed" }, 409);
     if (session.revokeRequestedAt !== undefined && !session.revokePersisted) {
@@ -628,6 +661,8 @@ export class PairingRoom extends DurableObject<Env> {
   private async createHandoff(body: Record<string, unknown>) {
     const data = validatePayload(body.data);
     if (!data) return json({ error: "invalid_payload" }, 400);
+    const policy = await mobileReleaseDecision(this.env);
+    if (policy.status !== "allowed") return mobileReleaseDenial(policy);
     const now = Date.now();
     const event = { id: crypto.randomUUID(), data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
     const saved = await this.ctx.storage.transaction(async (transaction) => {
@@ -650,29 +685,31 @@ export class PairingRoom extends DurableObject<Env> {
     });
     if ("error" in saved) return json({ error: saved.error }, saved.status);
     const { session } = saved;
-    const webCount = this.ctx.getWebSockets("web").length;
-    const connectorSockets = webCount > 0
-      ? []
-      : await this.getActiveConnectorSockets(session.web.id).catch(() => []);
-    const route = handoffDeliveryRoute({ web: webCount, connector: connectorSockets.length });
-    if (route === "web") {
-      this.broadcast({ type: "handoff", event: publicEvent(event) }, "web");
-    } else if (route === "connector") {
-      const message = JSON.stringify({ type: "handoff", eventId: event.id });
-      let sent = false;
-      for (const socket of connectorSockets) {
-        try {
-          socket.send(message);
-          sent = true;
-        } catch {
-          socket.close(1001, "socket unavailable");
-        }
+    const accepted = () => json({ event: publicEvent(event) }, 201);
+    if (policy.revision !== null && !await this.canDeliverHandoff(policy.revision)) return accepted();
+
+    const webMessage = { type: "handoff", event: publicEvent(event) };
+    if (this.broadcast(webMessage, "web")) return accepted();
+
+    const connectorSockets = await this.getActiveConnectorSockets(session.web.id).catch(() => []);
+    if (policy.revision !== null && !await this.canDeliverHandoff(policy.revision)) return accepted();
+    if (this.broadcast(webMessage, "web")) return accepted();
+
+    const connectorMessage = JSON.stringify({ type: "handoff", eventId: event.id });
+    let sentToConnector = false;
+    for (const socket of connectorSockets) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      try {
+        socket.send(connectorMessage);
+        sentToConnector = true;
+      } catch {
+        socket.close(1001, "socket unavailable");
       }
-      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
-    } else {
-      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     }
-    return json({ event: publicEvent(event) }, 201);
+    if (!sentToConnector) {
+      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event, policy.revision));
+    }
+    return accepted();
   }
 
   private async acknowledgeHandoff(request: Request, body: Record<string, unknown>) {
@@ -726,6 +763,10 @@ export class PairingRoom extends DurableObject<Env> {
     }
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
+    if (body.role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
     if (!expected && attemptDoesNotMatch(this.env, body.attemptId, session.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
@@ -1027,12 +1068,22 @@ export class PairingRoom extends DurableObject<Env> {
     });
   }
 
-  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent) {
+  private async canDeliverHandoff(revision: number | null): Promise<boolean> {
+    if (revision === null) return this.env.MOBILE_RELEASE_CONTROL_ENABLED !== "true";
+    const active = await mobileReleaseDecision(this.env);
+    return active.status === "allowed" && active.revision === revision;
+  }
+
+  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent, revision: number | null) {
+    if (!await this.canDeliverHandoff(revision)) return;
     const deadline = Date.now() + PUSH_DELIVERY_MS;
     const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind, ch.updated_at FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id <> '' AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC, ch.id LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
-      (channel, deadline) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt, deadline),
+      async (channel, deadline) => {
+        if (!await this.canDeliverHandoff(revision)) return { sent: false };
+        return sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt, deadline);
+      },
       async (channel) => { await this.env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE id = ? AND receiver_id = ? AND updated_at = ? AND revoked_at IS NULL").bind(Date.now(), channel.id, receiverId, channel.updated_at).run(); },
       deadline
     );
@@ -1041,13 +1092,21 @@ export class PairingRoom extends DurableObject<Env> {
   private broadcast(message: Record<string, unknown>, tag?: string) {
     const encoded = JSON.stringify(message);
     const connectorDisabled = approvedConnectorExtension(this.env) === "";
+    let sent = false;
     for (const socket of this.ctx.getWebSockets(tag)) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
       if (connectorDisabled && (socket.deserializeAttachment() as ConnectorAttachment | null)?.role === "connector") {
         socket.close(1008, "connector unavailable");
         continue;
       }
-      try { socket.send(encoded); } catch { socket.close(1001, "socket unavailable"); }
+      try {
+        socket.send(encoded);
+        sent = true;
+      } catch {
+        socket.close(1001, "socket unavailable");
+      }
     }
+    return sent;
   }
 
   private async requirePendingSession() {
@@ -1169,13 +1228,29 @@ export default {
 
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === MOBILE_RELEASE_ADMIN_PATH) {
+      return handleMobileReleaseAdmin(request, env, json, boundedHandoffRequest);
+    }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
+    if (request.method === "GET" && url.pathname === "/api/v1/mobile/release-policy") {
+      return withCors(json(await mobileReleaseDecision(env)), request);
+    }
 
     const createRequest = request.method === "POST" && url.pathname === "/api/v1/pairs";
     let admissionEpoch: number | undefined;
     const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     const action = match?.[2]?.toLowerCase() ?? "";
+    const mobileOperation = request.method === "GET" && url.pathname === "/api/v1/mobile/devices"
+      || request.method === "POST" && (
+        action === "claim" || url.pathname === "/api/v1/mobile/label"
+        || url.pathname === "/api/v1/handoffs" || url.pathname === "/api/v1/handoffs/status"
+      );
+    if (mobileOperation) {
+      const blocked = await rejectMobileRelease(env);
+      if (blocked) return withCors(blocked, request);
+    }
+
     const connectorRequest = url.pathname === "/api/v1/connector-links/claim"
       || CONNECTOR_CONNECTION_ACTIONS.has(action)
       || ((action === "ack" || action === "events")
@@ -1270,7 +1345,7 @@ export default {
           const slot = await readAdmissionSlot(env.DB, code);
           if (slot) {
             const result = action === "status"
-              ? await reservedPairStatus(request, slot, webToken)
+              ? await reservedPairStatus(request, env, slot, webToken)
               : action === "claim" ? await claimReservedPair(request, env, slot)
                 : action === "revoke" ? await revokeReservedPair(request, env, slot, webToken)
                   : await confirmReservedPair(request, env, slot, webToken);
@@ -1353,7 +1428,7 @@ export default {
       const response = await room.fetch(forwarded);
       if (response.status === 404 && ((action === "status" && request.method === "GET") || revokeRequest)) {
         try {
-          const retired = await retiredPairResponse(env.DB, code, request, webToken, revokeRequest);
+          const retired = await retiredPairResponse(env, code, request, webToken, revokeRequest);
           if (retired) {
             return revokeRequest && webToken && !bearerToken(request)
               ? clearPairCookie(retired, request, code) : withCors(retired, request);
@@ -1737,7 +1812,7 @@ async function revokePersistedPair(env: Env, code: string, generation: { webId: 
   return results[5].results.length === 1;
 }
 
-async function reservedPairStatus(request: Request, slot: AdmissionSlotLookup, webToken: string): Promise<Response> {
+async function reservedPairStatus(request: Request, env: Env, slot: AdmissionSlotLookup, webToken: string): Promise<Response> {
   const bearer = bearerToken(request);
   const role = bearer ? request.headers.get("x-qr-role") : webToken ? "web" : null;
   const isWeb = role === "web";
@@ -1745,6 +1820,10 @@ async function reservedPairStatus(request: Request, slot: AdmissionSlotLookup, w
   const tokenHash = isWeb ? slot.tokenHash : slot.mobileHash;
   const token = bearer || webToken;
   if (!token || !id || !tokenHash || tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   const attemptId = request.headers.get("x-qr-pair-attempt");
   if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
   if (slot.roomInitializationPending === 1) return json({ error: "pairing_retry_pending" }, 503);
@@ -1794,6 +1873,10 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
   const token = useCookie ? webToken : typeof body.token === "string" ? body.token : "";
   const digest = await hashToken(token);
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
   if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
@@ -1825,6 +1908,10 @@ async function revokeReservedPair(request: Request, env: Env, slot: AdmissionSlo
   const token = useCookie ? webToken : typeof body.token === "string" ? body.token : "";
   if (!token || await hashToken(token) !== (role === "web" ? slot.tokenHash : slot.mobileHash)) {
     return json({ error: "unauthorized" }, 401);
+  }
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
   }
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
   if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
@@ -1926,7 +2013,7 @@ function webSocketUnavailable() {
 
 function pairStub(env: Env, code: string) { return env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${code}`)); }
 
-async function retiredPairResponse(db: D1Database, code: string, request: Request, webToken: string, revoke: Request | null) {
+async function retiredPairResponse(env: Env, code: string, request: Request, webToken: string, revoke: Request | null) {
   const bearer = bearerToken(request);
   const body = revoke ? await revoke.json<Record<string, unknown>>().catch(() => null) : null;
   if (revoke && !body) return null;
@@ -1935,8 +2022,12 @@ async function retiredPairResponse(db: D1Database, code: string, request: Reques
   const attemptId = body?.attemptId ?? request.headers.get("x-qr-pair-attempt");
   if ((role !== "web" && role !== "mobile") || typeof token !== "string" || !token
       || (attemptId !== null && typeof attemptId !== "string")) return null;
-  const retired = await retiredPairForCredential(db, code, role, token, attemptId);
+  const retired = await retiredPairForCredential(env.DB, code, role, token, attemptId);
   if (!retired) return null;
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   return revoke ? json({ status: "revoked" }) : revokedPairStatus(code, retired.attemptId, retired.receiverId);
 }
 

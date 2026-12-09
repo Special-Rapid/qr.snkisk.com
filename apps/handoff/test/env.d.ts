@@ -8,6 +8,7 @@ declare namespace Cloudflare {
     PAIR_ADMISSION_PROTOTYPE?: string;
     PAIR_COLLECTION_ENABLED?: string;
     PAIR_REQUIRE_ATTEMPT_ID?: string;
+    MOBILE_RELEASE_CONTROL_ENABLED?: string;
     PAIR_DO: DurableObjectNamespace<import('../src/index').PairingRoom>;
   }
 }
