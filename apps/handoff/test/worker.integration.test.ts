@@ -13,6 +13,7 @@ const schema = `
   CREATE TABLE IF NOT EXISTS receiver_connectors (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, token_hash TEXT NOT NULL, extension_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_delivery_channels (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, connector_id TEXT, kind TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS pair_admission_room_initializations (code TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS retired_pair_receipts (code TEXT PRIMARY KEY, web_id TEXT, mobile_id TEXT, web_hash TEXT, mobile_hash TEXT, expires_at INTEGER);
   CREATE TABLE IF NOT EXISTS connector_link_tokens (token_hash TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, pairing_id TEXT NOT NULL, extension_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER);
   CREATE UNIQUE INDEX IF NOT EXISTS active_push_endpoint ON receiver_delivery_channels(endpoint) WHERE revoked_at IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS active_connector ON receiver_connectors(receiver_id, extension_id) WHERE revoked_at IS NULL;

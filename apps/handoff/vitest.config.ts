@@ -13,6 +13,11 @@ export default defineConfig(({ mode }) => ({
         CONNECTOR_RUNTIME_V2: connectorMode,
         ...(mode === "creation-pause" ? { PAIR_CREATION_PAUSED: "true" } : {}),
         ...(mode === "pair-admission" ? { PAIR_ADMISSION_PROTOTYPE: "true" } : {}),
+        ...(mode === "pair-collection" ? {
+          PAIR_ADMISSION_PROTOTYPE: "true",
+          PAIR_COLLECTION_ENABLED: "true",
+          PAIR_REQUIRE_ATTEMPT_ID: "true",
+        } : {}),
       },
     },
   })],

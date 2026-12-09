@@ -4,6 +4,7 @@ import receiversMigration from '../migrations/0001_receivers_and_pairs.sql?raw';
 import channelsMigration from '../migrations/0002_delivery_channels.sql?raw';
 import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import admissionMigration from '../migrations/0003_pair_admission_slots.sql?raw';
+import receiptsMigration from '../migrations/0007_retired_pair_receipts.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
 import { pairAdmissionProofAction } from '../src/pair-admission-proof';
@@ -93,6 +94,13 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
   });
   afterEach(() => vi.restoreAllMocks());
 
+  beforeAll(async () => {
+    for (const migration of [receiversMigration, channelsMigration, admissionMigration, receiptsMigration]) {
+      const statements = migration.split(';').map(statement => statement.trim()).filter(Boolean);
+      await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+    }
+  });
+
   beforeEach(async () => {
     fixtureNumber += 1;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
@@ -100,10 +108,6 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       return Response.json({ success: true, hostname: verificationConfig.PAIRING_TURNSTILE_HOSTNAME,
         action: pairAdmissionProofAction, challenge_ts: new Date().toISOString() });
     });
-    for (const migration of [receiversMigration, channelsMigration, admissionMigration]) {
-      const statements = migration.split(';').map(statement => statement.trim()).filter(Boolean);
-      await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
-    }
     await env.DB.batch([
       env.DB.prepare('DELETE FROM web_socket_leases'),
       env.DB.prepare('DELETE FROM pair_admission_room_initializations'),

@@ -63,6 +63,12 @@ Expired mobile enrollment cleanup is a separate rollout. Users with active or pe
 
 The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
 
+### Retired pair collection
+
+Apply migration 0007 before deploying the Worker. It creates a receipt table and a retry marker without changing the state of existing links. Collection starts disabled. Existing revoked pairs become eligible after 30 days. The Worker checks the exact room generation and waits for its connections to close. D1 removes eligible rows in one transaction and keeps a terminal receipt for up to seven days. The receipt table holds at most 2,048 rows. A full receipt table delays collection. Mobile registrations are preserved.
+
+Before activation, verify that the compatible app has been distributed, required-update control is proven, and older Worker and Durable Object deployments have converged. Keep reserved admission enabled. Enable `PAIR_REQUIRE_ATTEMPT_ID` first and check ordinary confirmation and disconnect flows before enabling `PAIR_COLLECTION_ENABLED`. To pause collection, remove `PAIR_COLLECTION_ENABLED` and retain attempt-ID enforcement. Both allocation routes keep a code unavailable while its receipt remains.
+
 ## Web inbox connection budgets
 
 Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.

@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { claimPairCollection, collectRetiredPair, expireRetiredPairReceipts, retiredPairCandidates } from "./pair-collection";
 import { retiredPairForCredential } from "./retired-pair";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
@@ -21,6 +22,8 @@ type Env = {
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;
   PAIR_ADMISSION_PROTOTYPE?: string;
+  PAIR_COLLECTION_ENABLED?: string;
+  PAIR_REQUIRE_ATTEMPT_ID?: string;
   WEB_SOCKET_LEGACY_DRAIN?: string;
   PAIRING_TURNSTILE_SITE_KEY?: string;
   PAIRING_TURNSTILE_SECRET?: string;
@@ -107,6 +110,9 @@ const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PAIR_REVOKE_RETRY_MS = 5_000;
+const PAIR_COLLECTION_GRACE_MS = 30 * 24 * 60 * 60_000;
+const PAIR_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
+const PAIR_COLLECTION_RETRY_MS = 15 * 60_000;
 const MAX_PAIR_REVOKE_RETRY_MS = 15 * 60_000;
 const REVOKE_PERSISTED_HEADER = "x-qr-internal-revoke-persisted";
 const PAIR_ADMISSION_PROTOCOL = "reserved-pair-v1";
@@ -168,6 +174,13 @@ export class PairingRoom extends DurableObject<Env> {
     const body = await request.json<Record<string, unknown>>().catch(() => null);
     if (!body) return json({ error: "invalid_request" }, 400);
     if (request.method === "POST" && url.pathname === "/create") return this.create(body);
+    if (request.method === "POST" && url.pathname === "/retire-closed-pair" && pairCollectionEnabled(this.env)) {
+      const { code, webId, mobileId } = body;
+      if (typeof code !== "string" || typeof webId !== "string" || typeof mobileId !== "string") {
+        return json({ error: "invalid_pair" }, 400);
+      }
+      return this.preparePairCollection(code, webId, mobileId);
+    }
     if (request.method === "POST" && url.pathname === "/initialize-reserved-pair") return this.writeReservedRoom(body, "paired");
     if (request.method === "POST" && url.pathname === "/revoke-reserved-room") return this.writeReservedRoom(body, "revoked");
     if (request.method === "POST" && url.pathname === "/revoke-settled-reservation") {
@@ -331,6 +344,13 @@ export class PairingRoom extends DurableObject<Env> {
   private async create(body: Record<string, unknown>) {
     const code = normalizePairCode(String(body.code ?? ""));
     if (!code) return json({ error: "invalid_code" }, 400);
+    if (pairingCreationPaused(this.env) || this.env.PAIR_ADMISSION_PROTOTYPE === "true") return pairingCreationUnavailable();
+    const retained = await this.env.DB.prepare(`
+      SELECT id FROM pairings WHERE id = ?1
+      UNION ALL SELECT code FROM retired_pair_receipts WHERE code = ?1
+      LIMIT 1
+    `).bind(code).first();
+    if (retained) return json({ error: "code_in_use" }, 409);
 
     const token = createOpaqueToken();
     const session: PairSession = {
@@ -352,6 +372,34 @@ export class PairingRoom extends DurableObject<Env> {
     if (created === "paused") return pairingCreationUnavailable();
     if (created === "occupied") return json({ error: "code_in_use" }, 409);
     return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, attemptId: session.web.id, token });
+  }
+
+  private async preparePairCollection(code: string, webId: string, mobileId: string) {
+    const settled = await this.ctx.blockConcurrencyWhile(async () => {
+      if (this.activeAlarms !== 0 || this.pairingWrite || this.revocationWrite) return false;
+      const current = await this.getSession();
+      if (!current) {
+        return (await this.ctx.storage.list({ limit: 1 })).size === 0
+          && await this.ctx.storage.getAlarm() === null
+          && this.ctx.getWebSockets().every(socket => socket.readyState === WebSocket.CLOSED);
+      }
+      if (current.code !== code || current.web.id !== webId || current.mobile?.id !== mobileId
+          || current.status !== "revoked" || current.persistingPair
+          || (current.revokeRequestedAt !== undefined && !current.revokePersisted)) return false;
+      const sockets = this.ctx.getWebSockets().filter(socket => socket.readyState !== WebSocket.CLOSED);
+      for (const socket of sockets) {
+        if (socket.readyState === WebSocket.OPEN) socket.close(1001, "pair closed");
+      }
+      if (sockets.length !== 0) return false;
+      return this.ctx.storage.transaction(async transaction => {
+        const current = await transaction.get<PairSession>(this.sessionKey);
+        if (!current || current.web.id !== webId || current.mobile?.id !== mobileId || current.status !== "revoked") return false;
+        await transaction.delete([this.sessionKey, this.eventsKey]);
+        await transaction.deleteAlarm();
+        return true;
+      });
+    });
+    return new Response(null, { status: settled ? 204 : 409 });
   }
 
   private async writeReservedRoom(body: Record<string, unknown>, status: "paired" | "revoked") {
@@ -443,7 +491,7 @@ export class PairingRoom extends DurableObject<Env> {
     if (!stored) return json({ error: "not_found" }, 404);
     const authenticated = await this.authorizeSessionReceiver(stored, body);
     if (!authenticated) return json({ error: "unauthorized" }, 401);
-    if (body.attemptId !== undefined && body.attemptId !== stored.web.id) {
+    if (attemptDoesNotMatch(this.env, body.attemptId, stored.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
     const session = await this.ctx.storage.transaction(async (transaction) => {
@@ -670,7 +718,7 @@ export class PairingRoom extends DurableObject<Env> {
     }
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
-    if (body.attemptId !== undefined && body.attemptId !== session.web.id) {
+    if (!expected && attemptDoesNotMatch(this.env, body.attemptId, session.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
     const revoking = await this.ctx.storage.transaction(async (transaction) => {
@@ -1085,6 +1133,10 @@ export default {
     const housekeepAdmission = env.PAIR_ADMISSION_PROTOTYPE === "true"
       ? [clearRetiredAdmissionSlots(env.DB, controller.scheduledTime), reconcileReservedRooms(env, controller.scheduledTime)]
       : [];
+    if (pairCollectionEnabled(env)) housekeepAdmission.push(collectClosedPairs(env, controller.scheduledTime));
+    if (env.PAIR_ADMISSION_PROTOTYPE === "true" && env.PAIR_REQUIRE_ATTEMPT_ID === "true") {
+      housekeepAdmission.push(expireRetiredPairReceipts(env.DB, controller.scheduledTime));
+    }
     const legacyDrain = env.WEB_SOCKET_LEGACY_DRAIN === "true"
       ? drainLegacyWebSockets(env.DB, async (code) => {
         const response = await pairStub(env, code).fetch("https://pair.internal/check-legacy-web-sockets", jsonRequest({}));
@@ -1729,7 +1781,7 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
   const digest = await hashToken(token);
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
-  if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
+  if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
     .catch((error: unknown) => {
       if (!pairStorageAtCapacity(error)) throw error;
@@ -1761,7 +1813,7 @@ async function revokeReservedPair(request: Request, env: Env, slot: AdmissionSlo
     return json({ error: "unauthorized" }, 401);
   }
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
-  if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
+  if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   if (!slot.mobileId || slot.webConfirmed !== 1 || slot.mobileConfirmed !== 1) return json({ error: "not_paired" }, 409);
   const identity: RoomInitialization = {
     code: slot.code, slotId: slot.id, generation: slot.generation, webId: slot.receiverId, mobileId: slot.mobileId,
@@ -1828,6 +1880,28 @@ async function createReservedWebPair(
     return withCors(pairingCreationUnavailable(), request);
   }
   return withCors(pairingCreationUnavailable(), request);
+}
+
+function attemptDoesNotMatch(env: Env, attemptId: unknown, expected: string) {
+  return (env.PAIR_REQUIRE_ATTEMPT_ID === "true" || (attemptId !== null && attemptId !== undefined))
+    && attemptId !== expected;
+}
+
+function pairCollectionEnabled(env: Env) {
+  return env.PAIR_COLLECTION_ENABLED === "true" && env.PAIR_REQUIRE_ATTEMPT_ID === "true"
+    && env.PAIR_ADMISSION_PROTOTYPE === "true";
+}
+
+async function collectClosedPairs(env: Env, now: number) {
+  const candidates = await retiredPairCandidates(env.DB, now - PAIR_COLLECTION_GRACE_MS, now);
+  const results = await Promise.allSettled(candidates.results.map(async pair => {
+    if (!await claimPairCollection(env.DB, pair, now, now + PAIR_COLLECTION_RETRY_MS)) return;
+    const disposition = await pairStub(env, pair.code).fetch("https://pair.internal/retire-closed-pair", jsonRequest(pair));
+    if (disposition.status === 409) return;
+    if (disposition.status !== 204) throw new Error("pair_collection_unavailable");
+    await collectRetiredPair(env.DB, pair, now + PAIR_RECEIPT_TTL_MS);
+  }));
+  if (results.some(result => result.status === "rejected")) throw new Error("pair_collection_incomplete");
 }
 
 function webSocketUnavailable() {
