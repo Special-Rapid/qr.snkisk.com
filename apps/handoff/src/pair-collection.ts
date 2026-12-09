@@ -12,6 +12,7 @@ const identity = "p.id = ?1 AND p.web_receiver_id = ?2 AND p.mobile_receiver_id 
 const recoverable = `
   NOT EXISTS (SELECT 1 FROM pair_admission_room_initializations init WHERE init.code = p.id)
   AND NOT EXISTS (SELECT 1 FROM pair_admission_slots s WHERE s.code = p.id)
+  AND NOT EXISTS (SELECT 1 FROM web_socket_leases lease WHERE lease.code = p.id)
   AND NOT EXISTS (SELECT 1 FROM pairings linked
     WHERE linked.id <> p.id AND (linked.web_receiver_id = p.web_receiver_id OR linked.mobile_receiver_id = p.web_receiver_id))
   AND NOT EXISTS (SELECT 1 FROM connector_link_tokens t
