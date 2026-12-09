@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
+import { retiredPairForCredential } from "./retired-pair";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
@@ -669,6 +670,9 @@ export class PairingRoom extends DurableObject<Env> {
     }
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
+    if (body.attemptId !== undefined && body.attemptId !== session.web.id) {
+      return json({ error: "pair_attempt_changed" }, 409);
+    }
     const revoking = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id
@@ -1281,6 +1285,17 @@ export default {
       const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody });
       const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
       const response = await room.fetch(forwarded);
+      if (response.status === 404 && ((action === "status" && request.method === "GET") || revokeRequest)) {
+        try {
+          const retired = await retiredPairResponse(env.DB, code, request, webToken, revokeRequest);
+          if (retired) {
+            return revokeRequest && webToken && !bearerToken(request)
+              ? clearPairCookie(retired, request, code) : withCors(retired, request);
+          }
+        } catch {
+          return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+        }
+      }
       if (action === "status" && response.ok) {
         const status = await response.clone().json<{ status: string; attemptId?: string; receiverId?: string }>();
         if (status.status === "revoked") {
@@ -1476,7 +1491,12 @@ async function mobileDevices(request: Request, env: Env) {
   if (!token) return json({ error: "unauthorized" }, 401);
   const mobile = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(await hashToken(token)).first<{ id: string }>();
   if (!mobile) return json({ error: "unauthorized" }, 401);
-  const devices = await env.DB.prepare("SELECT p.id, r.label, p.created_at AS createdAt FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL ORDER BY p.created_at DESC").bind(mobile.id).all<{ id: string; label: string; createdAt: number }>();
+  const devices = await env.DB.prepare(`
+    SELECT p.id, p.web_receiver_id AS attemptId, r.label, p.created_at AS createdAt
+    FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+    WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
+    ORDER BY p.created_at DESC
+  `).bind(mobile.id).all<{ id: string; attemptId: string; label: string; createdAt: number }>();
   return json({ deviceCount: devices.results.length, devices: devices.results });
 }
 
@@ -1817,6 +1837,20 @@ function webSocketUnavailable() {
 }
 
 function pairStub(env: Env, code: string) { return env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${code}`)); }
+
+async function retiredPairResponse(db: D1Database, code: string, request: Request, webToken: string, revoke: Request | null) {
+  const bearer = bearerToken(request);
+  const body = revoke ? await revoke.json<Record<string, unknown>>().catch(() => null) : null;
+  if (revoke && !body) return null;
+  const role = body ? body.role : bearer ? request.headers.get("x-qr-role") : "web";
+  const token = body ? body.token : bearer || webToken;
+  const attemptId = body?.attemptId ?? request.headers.get("x-qr-pair-attempt");
+  if ((role !== "web" && role !== "mobile") || typeof token !== "string" || !token
+      || (attemptId !== null && typeof attemptId !== "string")) return null;
+  const retired = await retiredPairForCredential(db, code, role, token, attemptId);
+  if (!retired) return null;
+  return revoke ? json({ status: "revoked" }) : revokedPairStatus(code, retired.attemptId, retired.receiverId);
+}
 
 function revokedPairStatus(code: string, attemptId?: string, receiverId?: string): Response {
   return json({ status: "revoked", code, attemptId, receiverId });

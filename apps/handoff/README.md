@@ -61,6 +61,8 @@ D1 counts retained pairing and receiver rows, including revoked rows. Migration 
 
 Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
 
+The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
+
 ## Web inbox connection budgets
 
 Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.

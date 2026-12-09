@@ -147,7 +147,7 @@ export default function PairScreen() {
     if (!identity) return;
     setRemovingId(device.id);
     try {
-      await revokePair({ code: device.id, receiverId: identity.receiverId, token: identity.token, role: 'mobile', phrase: '', expiresAt: 0, status: 'paired' });
+      await revokePair({ code: device.id, attemptId: device.attemptId, receiverId: identity.receiverId, token: identity.token, role: 'mobile', phrase: '', expiresAt: 0, status: 'paired' });
       await refreshDevices(identity);
       if (pair?.code === device.id) setPair(null);
       setMessage(`${device.label} ${t.pairRemoveLabel}`);
