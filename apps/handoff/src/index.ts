@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
+import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
 import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
 import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
@@ -19,6 +20,7 @@ type Env = {
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;
   PAIR_ADMISSION_PROTOTYPE?: string;
+  WEB_SOCKET_LEGACY_DRAIN?: string;
   PAIRING_TURNSTILE_SITE_KEY?: string;
   PAIRING_TURNSTILE_SECRET?: string;
   PAIRING_TURNSTILE_HOSTNAME?: string;
@@ -146,6 +148,14 @@ export class PairingRoom extends DurableObject<Env> {
     if (request.method === "POST" && url.pathname === "/retire-web-socket") {
       const owner = await request.json<{ id: string; code: string }>();
       return this.retireWebSocket(owner.id, owner.code);
+    }
+    if (request.method === "POST" && url.pathname === "/check-legacy-web-sockets"
+        && this.env.WEB_SOCKET_LEGACY_DRAIN === "true") {
+      const settled = this.ctx.getWebSockets("web").every(socket => {
+        const attachment = socket.deserializeAttachment() as WebAttachment | null;
+        return socket.readyState === WebSocket.CLOSED || Boolean(attachment?.leaseId);
+      });
+      return new Response(null, { status: settled ? 204 : 409 });
     }
     if (url.pathname === "/rate" && request.method === "POST") return this.rateLimit();
 
@@ -1071,11 +1081,20 @@ export default {
     const housekeepAdmission = env.PAIR_ADMISSION_PROTOTYPE === "true"
       ? [clearRetiredAdmissionSlots(env.DB, controller.scheduledTime), reconcileReservedRooms(env, controller.scheduledTime)]
       : [];
-    const results = await Promise.allSettled([socketRetirements, ...housekeepAdmission]);
-    if (results.slice(1).some(result => result.status === "rejected")) {
+    const legacyDrain = env.WEB_SOCKET_LEGACY_DRAIN === "true"
+      ? drainLegacyWebSockets(env.DB, async (code) => {
+        const response = await pairStub(env, code).fetch("https://pair.internal/check-legacy-web-sockets", jsonRequest({}));
+        if (response.status === 409) return false;
+        if (response.status !== 204) throw new Error("legacy_web_socket_check_unavailable");
+        return true;
+      })
+      : Promise.resolve();
+    const results = await Promise.allSettled([socketRetirements, legacyDrain, ...housekeepAdmission]);
+    if (results.slice(2).some(result => result.status === "rejected")) {
       throw new Error("pair_admission_housekeeping_incomplete");
     }
     if (results[0].status === "rejected") throw results[0].reason;
+    if (results[1].status === "rejected") throw results[1].reason;
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
