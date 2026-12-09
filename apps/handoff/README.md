@@ -69,6 +69,14 @@ Apply migration 0007 before deploying the Worker. It creates a receipt table and
 
 Before activation, verify that the compatible app has been distributed, required-update control is proven, and older Worker and Durable Object deployments have converged. Keep reserved admission enabled. Enable `PAIR_REQUIRE_ATTEMPT_ID` first and check ordinary confirmation and disconnect flows before enabling `PAIR_COLLECTION_ENABLED`. To pause collection, remove `PAIR_COLLECTION_ENABLED` and retain attempt-ID enforcement. Both allocation routes keep a code unavailable while its receipt remains.
 
+### Unlinked mobile enrollments
+
+Migration 0008 records when a phone lost its last PC link. The pairing transaction clears that timestamp when a phone links to any PC. Removing an old PC link from storage does not remove the timestamp. The migration does not expire any registrations.
+
+Keep the D1 enrollment policy disabled until the compatible app is distributed and its server-side release controls have been verified. After reserved admission is live, close legacy creation and claims in the D1 policy. Allow already claimed legacy connections to finish. Confirm from the live Durable Object inventory that no old pending or uncertain commit remains, including rooms whose normal retry alarms stopped. Record the successful verification in `legacy_drained_at` only after all earlier Worker versions have converged. Thereafter, legacy confirmation can read an already committed result but cannot write a new pairing. Keep both legacy cutover values when pausing expiry. An incomplete or unavailable inventory keeps expiry disabled.
+
+The enrollment must be unlinked for 30 days and at least 30 days must have passed since the post-verification activation. Once the Worker flag and the D1 policy are both enabled, each scheduled run expires at most eight eligible registrations. The transaction preserves phones with a pairing, pending reservation, or retained reference. To suspend expiry, disable the policy. A phone whose registration already expired can re-enroll using a new PC code.
+
 ## Web inbox connection budgets
 
 Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.
