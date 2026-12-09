@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
 import { claimPairCollection, collectRetiredPair, expireRetiredPairReceipts, retiredPairCandidates } from "./pair-collection";
+import { expireIdleMobileEnrollments } from "./mobile-enrollment-retention";
 import { retiredPairForCredential } from "./retired-pair";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
@@ -24,6 +25,7 @@ type Env = {
   PAIR_ADMISSION_PROTOTYPE?: string;
   PAIR_COLLECTION_ENABLED?: string;
   PAIR_REQUIRE_ATTEMPT_ID?: string;
+  PAIR_MOBILE_EXPIRY_ENABLED?: string;
   WEB_SOCKET_LEGACY_DRAIN?: string;
   PAIRING_TURNSTILE_SITE_KEY?: string;
   PAIRING_TURNSTILE_SECRET?: string;
@@ -346,10 +348,12 @@ export class PairingRoom extends DurableObject<Env> {
     if (!code) return json({ error: "invalid_code" }, 400);
     if (pairingCreationPaused(this.env) || this.env.PAIR_ADMISSION_PROTOTYPE === "true") return pairingCreationUnavailable();
     const retained = await this.env.DB.prepare(`
-      SELECT id FROM pairings WHERE id = ?1
-      UNION ALL SELECT code FROM retired_pair_receipts WHERE code = ?1
+      SELECT 'closed' AS state FROM mobile_enrollment_retention WHERE singleton = 1 AND legacy_claims_closed = 1
+      UNION ALL SELECT 'occupied' FROM pairings WHERE id = ?1
+      UNION ALL SELECT 'occupied' FROM retired_pair_receipts WHERE code = ?1
       LIMIT 1
-    `).bind(code).first();
+    `).bind(code).first<string>("state");
+    if (retained === "closed") return pairingCreationUnavailable();
     if (retained) return json({ error: "code_in_use" }, 409);
 
     const token = createOpaqueToken();
@@ -460,6 +464,10 @@ export class PairingRoom extends DurableObject<Env> {
     const session = await this.requirePendingSession();
     if (session instanceof Response) return session;
     if (session.mobile) return json({ error: "already_claimed" }, 409);
+    const closed = await this.env.DB.prepare(
+      "SELECT legacy_claims_closed FROM mobile_enrollment_retention WHERE singleton = 1",
+    ).first<number>("legacy_claims_closed");
+    if (closed === 1) return json({ error: "expired" }, 410);
     const existingId = typeof body.mobileReceiverId === "string" ? body.mobileReceiverId : "";
     const existingToken = typeof body.mobileToken === "string" ? body.mobileToken : "";
     let token: string;
@@ -1060,6 +1068,7 @@ export class PairingRoom extends DurableObject<Env> {
     const mobile = session.mobile;
     if (!mobile) return false;
     const now = Date.now();
+    const legacyCommitOpen = "NOT EXISTS (SELECT 1 FROM mobile_enrollment_retention WHERE singleton = 1 AND legacy_drained_at > 0)";
     const quotaAvailable = `NOT EXISTS(
       SELECT 1 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
       WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
@@ -1078,6 +1087,7 @@ export class PairingRoom extends DurableObject<Env> {
             AND (r.token_hash <> proposed.web_hash OR r.kind <> 'web' OR r.revoked_at IS NOT NULL))
           AND NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = proposed.mobile_id
             AND (r.token_hash <> proposed.mobile_hash OR r.kind <> 'mobile' OR r.revoked_at IS NOT NULL))
+          AND ${legacyCommitOpen}
           AND ${quotaAvailable}
       )
       INSERT INTO receivers (id, token_hash, kind, label, created_at)
@@ -1093,6 +1103,7 @@ export class PairingRoom extends DurableObject<Env> {
         WHERE w.id = ? AND w.token_hash = ? AND w.kind = 'web' AND w.revoked_at IS NULL
           AND m.id = ? AND m.token_hash = ? AND m.kind = 'mobile' AND m.revoked_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?)
+          AND ${legacyCommitOpen}
           AND ${quotaAvailable}`)
         .bind(session.code, now, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash,
           session.code, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
@@ -1136,6 +1147,9 @@ export default {
     if (pairCollectionEnabled(env)) housekeepAdmission.push(collectClosedPairs(env, controller.scheduledTime));
     if (env.PAIR_ADMISSION_PROTOTYPE === "true" && env.PAIR_REQUIRE_ATTEMPT_ID === "true") {
       housekeepAdmission.push(expireRetiredPairReceipts(env.DB, controller.scheduledTime));
+      if (env.PAIR_MOBILE_EXPIRY_ENABLED === "true") {
+        housekeepAdmission.push(expireIdleMobileEnrollments(env.DB, controller.scheduledTime));
+      }
     }
     const legacyDrain = env.WEB_SOCKET_LEGACY_DRAIN === "true"
       ? drainLegacyWebSockets(env.DB, async (code) => {
