@@ -87,7 +87,7 @@ export function createHandoffPushSender(client: PushClient = webpush, fetchReque
         method: "POST",
         headers,
         body: details.body ? new Uint8Array(details.body) : undefined,
-        redirect: "error",
+        redirect: "manual",
         signal: AbortSignal.timeout(timeout)
       });
       if (response.body) void response.body.cancel().catch(() => {});
