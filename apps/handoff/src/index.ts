@@ -21,7 +21,6 @@ import {
 type Env = MobileReleaseAdminEnv & {
   ASSETS: Fetcher;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
-  MOBILE_RELEASE_CONTROL_ENABLED?: string;
   APPROVED_CHROME_EXTENSION_ID?: string;
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;

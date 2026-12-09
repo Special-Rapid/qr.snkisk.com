@@ -1,4 +1,5 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { acceptsReleaseConsole, handleReleaseConsole } from "./mobile-release-console";
 import { publishMobileReleasePolicy, readMobileReleasePolicy, type PolicySettings } from "./mobile-release-policy-store";
 
 export const MOBILE_RELEASE_ADMIN_PATH = "/api/admin/mobile-release-policy";
@@ -9,6 +10,7 @@ export type MobileReleaseAdminEnv = {
   MOBILE_RELEASE_ACCESS_ISSUER?: string;
   MOBILE_RELEASE_ACCESS_AUDIENCE?: string;
   MOBILE_RELEASE_ACCESS_OPERATOR?: string;
+  MOBILE_RELEASE_CONTROL_ENABLED?: string;
 };
 
 const keySets = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
@@ -74,11 +76,16 @@ export async function handleMobileReleaseAdmin(
 
   const actor = await verifiedOperator(request, env);
   if (!actor) return json({ error: "forbidden" }, 403);
+  const consoleRequested = acceptsReleaseConsole(request);
+  const enabled = env.MOBILE_RELEASE_CONTROL_ENABLED === "true";
 
   try {
     if (request.method === "GET") {
+      if (consoleRequested) return await handleReleaseConsole(request, env.DB, actor, enabled);
       const snapshot = await readMobileReleasePolicy(env.DB);
-      return json(snapshot ?? { currentRevision: 0, policy: null });
+      const response = json(snapshot ?? { currentRevision: 0, policy: null });
+      response.headers.set("Vary", "Accept");
+      return response;
     }
     if (request.method !== "POST") {
       const response = json({ error: "method_not_allowed" }, 405);
@@ -87,11 +94,13 @@ export async function handleMobileReleaseAdmin(
     }
     if (request.headers.get("origin") !== origin) return json({ error: "forbidden_origin" }, 403);
     const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
-    if (mediaType !== "application/json") return json({ error: "unsupported_media_type" }, 415);
+    const consoleForm = consoleRequested && mediaType === "application/x-www-form-urlencoded";
+    if (!consoleForm && mediaType !== "application/json") return json({ error: "unsupported_media_type" }, 415);
     if (!request.body) return json({ error: "invalid_request" }, 400);
 
     const bounded = await limitBody(request);
     if (bounded instanceof Response) return bounded;
+    if (consoleForm) return await handleReleaseConsole(bounded, env.DB, actor, enabled);
     const input = await bounded.json<unknown>().catch(() => null);
     if (!input || typeof input !== "object" || !("confirmed" in input) || input.confirmed !== true
       || !("expectedRevision" in input) || typeof input.expectedRevision !== "number"
@@ -102,6 +111,7 @@ export async function handleMobileReleaseAdmin(
 
     const settings = parseSettings(input.settings);
     if (!settings) return json({ error: "invalid_request" }, 400);
+    if (settings.mode === "update_required") return json({ error: "release_verification_unavailable" }, 409);
     const { expectedRevision, operationId, reason } = input;
     const result = await publishMobileReleasePolicy(env.DB, { expectedRevision, operationId, reason, actor, settings }, Date.now());
     if (result.status === "invalid") return json({ error: "invalid_policy" }, 400);

@@ -34,6 +34,7 @@ export async function publishMobileReleasePolicy(
   db: D1Database,
   change: PolicyChange,
   now: number,
+  allowNewRevision = true,
 ): Promise<ChangeResult> {
   const { expectedRevision, operationId, actor, reason, settings } = change;
   const revision = expectedRevision + 1;
@@ -65,6 +66,7 @@ export async function publishMobileReleasePolicy(
 
   const previous = await prior();
   if (previous) return priorResult(previous);
+  if (!allowNewRevision) return { status: "conflict" };
 
   const decision = evaluateMobileRelease({ currentRevision: revision, policy }, null, now);
   if (decision.status === "mobile_release_policy_unavailable") return { status: "invalid" };
