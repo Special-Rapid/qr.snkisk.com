@@ -1,5 +1,6 @@
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
 
@@ -11,15 +12,23 @@ const schema = `
   CREATE TABLE IF NOT EXISTS pairings (id TEXT PRIMARY KEY, web_receiver_id TEXT NOT NULL, mobile_receiver_id TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_connectors (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, token_hash TEXT NOT NULL, extension_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_delivery_channels (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, connector_id TEXT, kind TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revoked_at INTEGER);
+  CREATE TABLE IF NOT EXISTS pair_admission_room_initializations (code TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS mobile_enrollment_retention (singleton INTEGER PRIMARY KEY, legacy_claims_closed INTEGER NOT NULL DEFAULT 0, legacy_drained_at INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS retired_pair_receipts (code TEXT PRIMARY KEY, web_id TEXT, mobile_id TEXT, web_hash TEXT, mobile_hash TEXT, expires_at INTEGER);
   CREATE TABLE IF NOT EXISTS connector_link_tokens (token_hash TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, pairing_id TEXT NOT NULL, extension_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER);
   CREATE UNIQUE INDEX IF NOT EXISTS active_push_endpoint ON receiver_delivery_channels(endpoint) WHERE revoked_at IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS active_connector ON receiver_connectors(receiver_id, extension_id) WHERE revoked_at IS NULL;
 `;
 
+beforeAll(async () => {
+  const statements = socketLeaseMigration.split(";").map(statement => statement.trim()).filter(Boolean);
+  await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+});
+
 beforeEach(async () => {
   await env.DB.exec(schema);
-  await env.DB.exec('DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers;');
-  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown']) {
+  await env.DB.exec('DELETE FROM web_socket_leases; DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
+  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown', `rate:web-socket:source:${await hashToken('unknown')}`]) {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
       await state.storage.delete('attempts');
@@ -64,6 +73,32 @@ describe('pairing request format', () => {
     const claim = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{"label":"QR Scan"}' });
     expect(claim.status).toBe(200);
   });
+});
+
+it.skipIf(creationPaused)('closes legacy creation while already claimed legacy pairs can finish draining', async () => {
+  const create = async () => {
+    const result = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(result.status).toBe(200);
+    const { code } = await result.json<{ code: string }>();
+    return { code, cookie: result.headers.get('set-cookie')! };
+  };
+  const claimed = await create();
+  const unclaimed = await create();
+  const claim = await api(`/api/v1/pairs/${claimed.code}/claim`, { method: 'POST', body: '{}' });
+  const { token } = await claim.json<{ token: string }>();
+  expect(claim.status).toBe(200);
+
+  await env.DB.prepare('INSERT INTO mobile_enrollment_retention (singleton, legacy_claims_closed) VALUES (1, 1)').run();
+  expect((await api('/api/v1/pairs', { method: 'POST', body: '{}' })).status).toBe(503);
+  expect((await api(`/api/v1/pairs/${unclaimed.code}/claim`, { method: 'POST', body: '{}' })).status).toBe(410);
+  const confirm = (role: 'web' | 'mobile') => api(`/api/v1/pairs/${claimed.code}/confirm`, {
+    method: 'POST', headers: role === 'web' ? { cookie: claimed.cookie } : {}, body: JSON.stringify({ role, token }),
+  });
+  expect((await confirm('web')).status).toBe(200);
+  await expect((await confirm('mobile')).json()).resolves.toMatchObject({ status: 'paired' });
+
+  await env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_drained_at = ? WHERE singleton = 1').bind(Date.now()).run();
+  await expect((await confirm('mobile')).json()).resolves.toMatchObject({ status: 'paired' });
 });
 
 describe('pair creation maintenance', () => {
@@ -886,6 +921,36 @@ describe('handoff Worker integration', () => {
     expect(socketResponse.webSocket).not.toBeNull();
     socketResponse.webSocket!.accept();
 
+    const otherTabs = await Promise.all(Array.from({ length: 3 }, () =>
+      api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } }),
+    ));
+    for (const tab of otherTabs) {
+      expect(tab.status).toBe(101);
+      tab.webSocket!.accept();
+    }
+    const waitForSlot = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(waitForSlot.status).toBe(429);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total')).toBe(4);
+    for (const tab of otherTabs) tab.webSocket!.close(1000);
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
+    const mainLease = await env.DB.prepare('SELECT id FROM web_socket_leases WHERE code = ?').bind(web.code).first('id');
+    const replacement = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(replacement.status).toBe(101);
+    replacement.webSocket!.accept();
+    const retired = new Promise<CloseEvent>(resolve => replacement.webSocket!.addEventListener('close', resolve, { once: true }));
+    const now = Date.now();
+    await env.DB.prepare('UPDATE web_socket_leases SET retire_at = ? WHERE code = ? AND id <> ?')
+      .bind(now - 1, web.code, mainLease).run();
+    await worker.scheduled(createScheduledController({ cron: '* * * * *', scheduledTime: now }), env);
+    await expect(retired).resolves.toMatchObject({ code: 1001 });
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
+
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ receiverId: mobile.receiverId, data: 'example.com/from-phone' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
     const handoff = await sent.json<{ handoffs: Array<{ code: string; eventId: string }> }>();
@@ -963,7 +1028,7 @@ describe('handoff Worker integration', () => {
     await api(`/api/v1/pairs/${secondWeb.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const devices = await api('/api/v1/mobile/devices', { headers: { authorization: `Bearer ${mobile.token}` } });
-    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 2, devices: [{ id: secondWeb.code, label: 'Windows のブラウザ' }, { id: firstWeb.code, label: 'Mac のブラウザ' }] });
+    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 2, devices: [{ id: secondWeb.code, attemptId: secondWeb.receiverId, label: 'Windows のブラウザ' }, { id: firstWeb.code, attemptId: firstWeb.receiverId, label: 'Mac のブラウザ' }] });
 
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'https://example.com/to-both' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
@@ -982,8 +1047,13 @@ describe('handoff Worker integration', () => {
     const complete = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(complete.json()).resolves.toMatchObject({ total: 2, acknowledged: 2, pending: 0 });
 
-    const revoked = await api(`/api/v1/pairs/${firstWeb.code}/revoke`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
-    expect(revoked.status).toBe(200);
+    const revoke = (attemptId: string) => api(`/api/v1/pairs/${firstWeb.code}/revoke`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token, attemptId }),
+    });
+    const stale = await revoke(secondWeb.receiverId);
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toEqual({ error: 'pair_attempt_changed' });
+    expect((await revoke(firstWeb.receiverId)).status).toBe(200);
     const remaining = await api('/api/v1/mobile/devices', { headers: { authorization: `Bearer ${mobile.token}` } });
     await expect(remaining.json()).resolves.toMatchObject({ deviceCount: 1, devices: [{ id: secondWeb.code, label: 'Windows のブラウザ' }] });
 

@@ -24,6 +24,7 @@ export type MobileIdentity = {
 
 export type PairedPcDevice = {
   id: string;
+  attemptId?: string;
   label: string;
   createdAt: number;
 };
@@ -119,7 +120,7 @@ export async function getMobileDevices(identity: MobileIdentity) {
 export async function revokePair(credential: PairCredential) {
   await request(`/api/v1/pairs/${encodeURIComponent(credential.code)}/revoke`, {
     method: 'POST',
-    body: { role: 'mobile', token: credential.token },
+    body: { role: 'mobile', token: credential.token, attemptId: credential.attemptId },
   });
 }
 

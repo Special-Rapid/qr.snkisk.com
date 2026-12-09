@@ -61,6 +61,7 @@ export async function reservePendingWebPair(
         SELECT 1 FROM pair_admission_state WHERE singleton = 1 AND enabled = 1 AND epoch = ?7
       )
       AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?1)
+      AND NOT EXISTS (SELECT 1 FROM retired_pair_receipts WHERE code = ?1)
       AND NOT EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = ?1)
       AND ?9 > unixepoch('subsec') * 1000
       AND NOT EXISTS (SELECT 1 FROM pair_admission_proofs WHERE digest = ?10)

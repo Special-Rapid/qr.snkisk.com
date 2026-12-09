@@ -1,8 +1,11 @@
 import { createScheduledController, env, runInDurableObject, SELF } from 'cloudflare:test';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import receiversMigration from '../migrations/0001_receivers_and_pairs.sql?raw';
 import channelsMigration from '../migrations/0002_delivery_channels.sql?raw';
+import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import admissionMigration from '../migrations/0003_pair_admission_slots.sql?raw';
+import receiptsMigration from '../migrations/0007_retired_pair_receipts.sql?raw';
+import mobileRetentionMigration from '../migrations/0008_idle_mobile_enrollments.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
 import { pairAdmissionProofAction } from '../src/pair-admission-proof';
@@ -51,16 +54,54 @@ async function claimAndConfirmWeb(link: Awaited<ReturnType<typeof reservedLink>>
 
 const reconciliationCron = '* * * * *';
 
-it('does not access D1 on a scheduled tick while admission is off', async () => {
+it('only checks WebSocket retirements on a scheduled tick while admission is off', async () => {
+  const prepare = vi.fn((sql: string) => {
+    expect(sql).toMatch(/^UPDATE web_socket_leases SET retire_at/);
+    return { bind: () => ({ all: async () => ({ results: [] }) }) };
+  });
   await expect(worker.scheduled(createScheduledController({ cron: reconciliationCron }), {
     ...env,
     PAIR_ADMISSION_PROTOTYPE: undefined,
-    get DB(): never { throw new Error('Disabled admission must not access D1'); },
+    DB: { prepare } as unknown as D1Database,
   })).resolves.toBeUndefined();
+  expect(prepare).toHaveBeenCalledOnce();
+});
+
+it('continues admission housekeeping when the WebSocket sweep is unavailable', async () => {
+  const prepare = vi.fn((sql: string) => ({
+    bind: () => ({
+      all: async () => {
+        if (sql.includes('web_socket_leases')) throw new Error('fixture socket maintenance unavailable');
+        return { results: [] };
+      },
+      run: async () => ({ success: true }),
+    }),
+  }));
+  await expect(worker.scheduled(createScheduledController({ cron: reconciliationCron }), {
+    ...env,
+    PAIR_ADMISSION_PROTOTYPE: "true",
+    DB: { prepare } as unknown as D1Database,
+  })).rejects.toThrow('fixture socket maintenance unavailable');
+  expect(prepare.mock.calls.map(([sql]) => sql)).toEqual(expect.arrayContaining([
+    expect.stringContaining('UPDATE pair_admission_slots'),
+    expect.stringContaining('UPDATE pair_admission_room_initializations'),
+  ]));
 });
 
 describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admission', () => {
+  beforeAll(async () => {
+    const statements = socketLeaseMigration.split(";").map(statement => statement.trim()).filter(Boolean);
+    await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+  });
   afterEach(() => vi.restoreAllMocks());
+
+  beforeAll(async () => {
+    for (const migration of [receiversMigration, channelsMigration, admissionMigration, receiptsMigration, mobileRetentionMigration]) {
+      const statements = migration.replace(/^--.*$/gm, '').split(/;\s*\n(?=(?:ALTER|CREATE|INSERT|UPDATE|$))/)
+        .map(statement => statement.trim()).filter(Boolean);
+      await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+    }
+  });
 
   beforeEach(async () => {
     fixtureNumber += 1;
@@ -69,11 +110,8 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       return Response.json({ success: true, hostname: verificationConfig.PAIRING_TURNSTILE_HOSTNAME,
         action: pairAdmissionProofAction, challenge_ts: new Date().toISOString() });
     });
-    for (const migration of [receiversMigration, channelsMigration, admissionMigration]) {
-      const statements = migration.split(';').map(statement => statement.trim()).filter(Boolean);
-      await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
-    }
     await env.DB.batch([
+      env.DB.prepare('DELETE FROM web_socket_leases'),
       env.DB.prepare('DELETE FROM pair_admission_room_initializations'),
       env.DB.prepare('DELETE FROM pair_admission_slots'),
       env.DB.prepare('DELETE FROM pair_admission_proofs'),

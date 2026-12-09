@@ -39,7 +39,8 @@ export async function verifyPairAdmissionProof(
     const response = await request("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
       method: "POST",
       body: new URLSearchParams({ secret: config.secret, response: token }),
-      redirect: "error",
+      // Workers at this compatibility date require manual mode to reject redirects.
+      redirect: "manual",
       signal: AbortSignal.timeout(siteverifyTimeoutMs),
     });
     if (!response.ok) return { status: "unavailable" };

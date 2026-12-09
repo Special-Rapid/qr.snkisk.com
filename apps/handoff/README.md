@@ -61,10 +61,36 @@ D1 counts retained pairing and receiver rows, including revoked rows. Migration 
 
 Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
 
+The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
+
+### Retired pair collection
+
+Apply migration 0007 before deploying the Worker. It creates a receipt table and a retry marker without changing the state of existing links. Collection starts disabled. Existing revoked pairs become eligible after 30 days. The Worker checks the exact room generation and waits for its connections to close. D1 removes eligible rows in one transaction and keeps a terminal receipt for up to seven days. The receipt table holds at most 2,048 rows. A full receipt table delays collection. Mobile registrations are preserved.
+
+Before activation, verify that the compatible app has been distributed, required-update control is proven, and older Worker and Durable Object deployments have converged. Keep reserved admission enabled. Enable `PAIR_REQUIRE_ATTEMPT_ID` first and check ordinary confirmation and disconnect flows before enabling `PAIR_COLLECTION_ENABLED`. To pause collection, remove `PAIR_COLLECTION_ENABLED` and retain attempt-ID enforcement. Both allocation routes keep a code unavailable while its receipt remains.
+
+### Unlinked mobile enrollments
+
+Migration 0008 records when a phone lost its last PC link. The pairing transaction clears that timestamp when a phone links to any PC. Removing an old PC link from storage does not remove the timestamp. The migration does not expire any registrations.
+
+Keep the D1 enrollment policy disabled until the compatible app is distributed and its server-side release controls have been verified. After reserved admission is live, close legacy creation and claims in the D1 policy. Allow already claimed legacy connections to finish. Confirm from the live Durable Object inventory that no old pending or uncertain commit remains, including rooms whose normal retry alarms stopped. Record the successful verification in `legacy_drained_at` only after all earlier Worker versions have converged. Thereafter, legacy confirmation can read an already committed result but cannot write a new pairing. Keep both legacy cutover values when pausing expiry. An incomplete or unavailable inventory keeps expiry disabled.
+
+The enrollment must be unlinked for 30 days and at least 30 days must have passed since the post-verification activation. Once the Worker flag and the D1 policy are both enabled, each scheduled run expires at most eight eligible registrations. The transaction preserves phones with a pairing, pending reservation, or retained reference. To suspend expiry, disable the policy. A phone whose registration already expired can re-enroll using a new PC code.
+
+## Web inbox connection budgets
+
+Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.
+
+The one-minute Worker schedule starts retiring leases after 15 minutes and processes at most 24 at a time. It releases a lease when the matching socket is closed or absent after its pending admission has been invalidated. A closing socket still consumes capacity. Apply the lease schema before deploying the Worker. The first request, alarm, or message on an older room closes pre-budget sockets. Verify older room convergence separately before treating the numerical ceiling as covering pre-deployment connections.
+
+### Retire pre-budget connections
+
+Migration 0006 adds a resumable pass over the retained D1 pairing room IDs. After the lease-enforcing Worker is active and older versions have drained, enable `WEB_SOCKET_LEGACY_DRAIN`. Each scheduled tick checks at most eight known rooms. A room with an old socket still closing holds the cursor. A room with only leased or closed sockets can advance it. The pass does not remove pairing data or close leased sockets. Read `web_socket_legacy_rollout.completed` to confirm that the known D1 room pass finished. Disable the setting to pause the pass.
+
 ## Mobile release policy administration
 
 The policy API at `/api/admin/mobile-release-policy` serves the operator on the configured HTTPS origin. Attach a dedicated Cloudflare Access application to the administrative path. The Worker verifies the application token against `MOBILE_RELEASE_ACCESS_ISSUER` and `MOBILE_RELEASE_ACCESS_AUDIENCE`, then checks its subject against `MOBILE_RELEASE_ACCESS_OPERATOR`. Set `MOBILE_RELEASE_ADMIN_ORIGIN` to the HTTPS origin that serves the administration path. Keep the public inbox and its WebSocket outside the Access application.
 
 A confirmed same-origin update includes the expected revision, an operation ID, a reason, and the desired mode and expiry. An update policy also supplies a release minimum or an explicit null for each platform. The policy store publishes the new revision and its audit entry in one insert. If another update committed first, the caller reloads before confirming new settings. A retry of the same operation returns its original revision. Rollback publishes a new revision with the intended earlier settings.
 
-The administration API and policy storage can be prepared before mobile enforcement is enabled. The mobile requests and delivery paths need their own policy checks and a verified release identity before a minimum version can be enforced.
+The mobile policy guard stays off until a normal policy is initialized and the mobile clients and verified release identity are ready. With the guard enabled, the app can read the current decision at `/api/v1/mobile/release-policy` without an enrollment. A maintenance decision pauses mobile pairing, device management, handoff submission and receipt checks. Browser receivers can still read already accepted handoffs and manage their existing links. A handoff accepted before a revision changes stays available for browser retrieval. Its socket and push notifications stop when the accepted revision is no longer current. Cleanup and in-flight pairing reconciliation continue so that recorded work converges.

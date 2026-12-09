@@ -18,7 +18,7 @@ it("verifies an ordinary proof and returns its bound digest and expiry", async (
     status: "verified", digest: await hashToken(proof), expiresAt: Date.parse("2026-12-04T10:04:00Z"),
   });
   expect(request).toHaveBeenCalledOnce();
-  expect(request.mock.calls[0][1]?.redirect).toBe("error");
+  expect(new Request(...request.mock.calls[0]).redirect).toBe("manual");
 });
 
 it("rejects absent or oversized proof before contacting the verifier", async () => {
@@ -40,7 +40,9 @@ it("rejects proof for a different site or action and proof outside the time wind
 });
 
 it("treats upstream failures and missing configuration as unavailable", async () => {
-  for (const response of [new Response(null, { status: 503 }), new Response("not JSON"), Response.json(null),
+  for (const response of [
+    Response.redirect("https://redirect-target.example.test/", 307),
+    new Response(null, { status: 503 }), new Response("not JSON"), Response.json(null),
     Response.json({ success: false, "error-codes": ["internal-error"] })]) {
     const request = vi.fn<typeof fetch>().mockResolvedValue(response);
     await expect(verifyPairAdmissionProof(proof, config, () => now, request)).resolves.toEqual({ status: "unavailable" });

@@ -1,9 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
 import { handleMobileReleaseAdmin, MOBILE_RELEASE_ADMIN_PATH, type MobileReleaseAdminEnv } from "./mobile-release-admin";
+import { evaluateMobileRelease } from "./mobile-release-policy";
+import { readMobileReleasePolicy } from "./mobile-release-policy-store";
+import { claimPairCollection, collectRetiredPair, expireRetiredPairReceipts, retiredPairCandidates } from "./pair-collection";
+import { expireIdleMobileEnrollments } from "./mobile-enrollment-retention";
+import { retiredPairForCredential } from "./retired-pair";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
-import { approvedPushEndpoint, deliverHandoffPush, handoffDeliveryRoute, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
+import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
+import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
+import { approvedPushEndpoint, deliverHandoffPush, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
 
 import {
   claimAdmissionSlot, claimRoomReconciliations, clearRetiredAdmissionSlots, confirmAdmissionSlot,
@@ -14,10 +21,15 @@ import {
 type Env = MobileReleaseAdminEnv & {
   ASSETS: Fetcher;
   PAIR_DO: DurableObjectNamespace<PairingRoom>;
+  MOBILE_RELEASE_CONTROL_ENABLED?: string;
   APPROVED_CHROME_EXTENSION_ID?: string;
   CONNECTOR_RUNTIME_V2?: string;
   PAIR_CREATION_PAUSED?: string;
   PAIR_ADMISSION_PROTOTYPE?: string;
+  PAIR_COLLECTION_ENABLED?: string;
+  PAIR_REQUIRE_ATTEMPT_ID?: string;
+  PAIR_MOBILE_EXPIRY_ENABLED?: string;
+  WEB_SOCKET_LEGACY_DRAIN?: string;
   PAIRING_TURNSTILE_SITE_KEY?: string;
   PAIRING_TURNSTILE_SECRET?: string;
   PAIRING_TURNSTILE_HOSTNAME?: string;
@@ -80,6 +92,8 @@ type ConnectorAttachment = {
   heartbeatAttemptAt?: number;
 };
 
+type WebAttachment = { role: "web"; leaseId?: string; code?: string };
+
 const CONNECTOR_LINK_TTL_MS = 60_000;
 const CONNECTOR_HEARTBEAT_WINDOW_MS = 60_000;
 const MAX_CONNECTOR_HEARTBEAT_WRITES_PER_ROOM = 4;
@@ -101,6 +115,9 @@ const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
 const PAIR_REVOKE_RETRY_MS = 5_000;
+const PAIR_COLLECTION_GRACE_MS = 30 * 24 * 60 * 60_000;
+const PAIR_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
+const PAIR_COLLECTION_RETRY_MS = 15 * 60_000;
 const MAX_PAIR_REVOKE_RETRY_MS = 15 * 60_000;
 const REVOKE_PERSISTED_HEADER = "x-qr-internal-revoke-persisted";
 const PAIR_ADMISSION_PROTOCOL = "reserved-pair-v1";
@@ -127,6 +144,28 @@ function pairingCreationUnavailable() {
   return json({ error: "try_again" }, 503);
 }
 
+async function mobileReleaseDecision(env: Env) {
+  if (env.MOBILE_RELEASE_CONTROL_ENABLED !== "true") return { status: "allowed", revision: null } as const;
+  try {
+    return evaluateMobileRelease(await readMobileReleasePolicy(env.DB), null, Date.now());
+  } catch {
+    return { status: "mobile_release_policy_unavailable" } as const;
+  }
+}
+
+type MobileReleaseDecision = Awaited<ReturnType<typeof mobileReleaseDecision>>;
+
+function mobileReleaseDenial(policy: Exclude<MobileReleaseDecision, { status: "allowed" }>): Response {
+  return json({ error: policy.status, ...("revision" in policy ? { revision: policy.revision } : {}) },
+    policy.status === "mobile_update_required" ? 403 : 503);
+}
+
+async function rejectMobileRelease(env: Env): Promise<Response | null> {
+  if (env.MOBILE_RELEASE_CONTROL_ENABLED !== "true") return null;
+  const policy = await mobileReleaseDecision(env);
+  return policy.status === "allowed" ? null : mobileReleaseDenial(policy);
+}
+
 export class PairingRoom extends DurableObject<Env> {
   private readonly attemptsKey = "attempts";
   private readonly sessionKey = "pair-session";
@@ -134,9 +173,24 @@ export class PairingRoom extends DurableObject<Env> {
   private pairingWrite: Promise<PairSession | null> | null = null;
   private revocationWrite: Promise<boolean> | null = null;
   private activeAlarms = 0;
+  private readonly pendingWebSockets = new Set<string>();
+  private checkedLegacyWebSockets = false;
 
   async fetch(request: Request) {
+    this.closeLegacyWebSockets();
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/retire-web-socket") {
+      const owner = await request.json<{ id: string; code: string }>();
+      return this.retireWebSocket(owner.id, owner.code);
+    }
+    if (request.method === "POST" && url.pathname === "/check-legacy-web-sockets"
+        && this.env.WEB_SOCKET_LEGACY_DRAIN === "true") {
+      const settled = this.ctx.getWebSockets("web").every(socket => {
+        const attachment = socket.deserializeAttachment() as WebAttachment | null;
+        return socket.readyState === WebSocket.CLOSED || Boolean(attachment?.leaseId);
+      });
+      return new Response(null, { status: settled ? 204 : 409 });
+    }
     if (url.pathname === "/rate" && request.method === "POST") return this.rateLimit();
 
     if (request.method === "GET" && url.pathname === "/status") return this.status(request);
@@ -147,6 +201,13 @@ export class PairingRoom extends DurableObject<Env> {
     const body = await request.json<Record<string, unknown>>().catch(() => null);
     if (!body) return json({ error: "invalid_request" }, 400);
     if (request.method === "POST" && url.pathname === "/create") return this.create(body);
+    if (request.method === "POST" && url.pathname === "/retire-closed-pair" && pairCollectionEnabled(this.env)) {
+      const { code, webId, mobileId } = body;
+      if (typeof code !== "string" || typeof webId !== "string" || typeof mobileId !== "string") {
+        return json({ error: "invalid_pair" }, 400);
+      }
+      return this.preparePairCollection(code, webId, mobileId);
+    }
     if (request.method === "POST" && url.pathname === "/initialize-reserved-pair") return this.writeReservedRoom(body, "paired");
     if (request.method === "POST" && url.pathname === "/revoke-reserved-room") return this.writeReservedRoom(body, "revoked");
     if (request.method === "POST" && url.pathname === "/revoke-settled-reservation") {
@@ -166,6 +227,7 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   async alarm() {
+    this.closeLegacyWebSockets();
     this.activeAlarms += 1;
     try {
       await this.handleAlarm();
@@ -309,6 +371,15 @@ export class PairingRoom extends DurableObject<Env> {
   private async create(body: Record<string, unknown>) {
     const code = normalizePairCode(String(body.code ?? ""));
     if (!code) return json({ error: "invalid_code" }, 400);
+    if (pairingCreationPaused(this.env) || this.env.PAIR_ADMISSION_PROTOTYPE === "true") return pairingCreationUnavailable();
+    const retained = await this.env.DB.prepare(`
+      SELECT 'closed' AS state FROM mobile_enrollment_retention WHERE singleton = 1 AND legacy_claims_closed = 1
+      UNION ALL SELECT 'occupied' FROM pairings WHERE id = ?1
+      UNION ALL SELECT 'occupied' FROM retired_pair_receipts WHERE code = ?1
+      LIMIT 1
+    `).bind(code).first<string>("state");
+    if (retained === "closed") return pairingCreationUnavailable();
+    if (retained) return json({ error: "code_in_use" }, 409);
 
     const token = createOpaqueToken();
     const session: PairSession = {
@@ -330,6 +401,34 @@ export class PairingRoom extends DurableObject<Env> {
     if (created === "paused") return pairingCreationUnavailable();
     if (created === "occupied") return json({ error: "code_in_use" }, 409);
     return json({ code, phrase: session.phrase, expiresAt: session.expiresAt, receiverId: session.web.id, attemptId: session.web.id, token });
+  }
+
+  private async preparePairCollection(code: string, webId: string, mobileId: string) {
+    const settled = await this.ctx.blockConcurrencyWhile(async () => {
+      if (this.activeAlarms !== 0 || this.pairingWrite || this.revocationWrite) return false;
+      const current = await this.getSession();
+      if (!current) {
+        return (await this.ctx.storage.list({ limit: 1 })).size === 0
+          && await this.ctx.storage.getAlarm() === null
+          && this.ctx.getWebSockets().every(socket => socket.readyState === WebSocket.CLOSED);
+      }
+      if (current.code !== code || current.web.id !== webId || current.mobile?.id !== mobileId
+          || current.status !== "revoked" || current.persistingPair
+          || (current.revokeRequestedAt !== undefined && !current.revokePersisted)) return false;
+      const sockets = this.ctx.getWebSockets().filter(socket => socket.readyState !== WebSocket.CLOSED);
+      for (const socket of sockets) {
+        if (socket.readyState === WebSocket.OPEN) socket.close(1001, "pair closed");
+      }
+      if (sockets.length !== 0) return false;
+      return this.ctx.storage.transaction(async transaction => {
+        const current = await transaction.get<PairSession>(this.sessionKey);
+        if (!current || current.web.id !== webId || current.mobile?.id !== mobileId || current.status !== "revoked") return false;
+        await transaction.delete([this.sessionKey, this.eventsKey]);
+        await transaction.deleteAlarm();
+        return true;
+      });
+    });
+    return new Response(null, { status: settled ? 204 : 409 });
   }
 
   private async writeReservedRoom(body: Record<string, unknown>, status: "paired" | "revoked") {
@@ -390,6 +489,10 @@ export class PairingRoom extends DurableObject<Env> {
     const session = await this.requirePendingSession();
     if (session instanceof Response) return session;
     if (session.mobile) return json({ error: "already_claimed" }, 409);
+    const closed = await this.env.DB.prepare(
+      "SELECT legacy_claims_closed FROM mobile_enrollment_retention WHERE singleton = 1",
+    ).first<number>("legacy_claims_closed");
+    if (closed === 1) return json({ error: "expired" }, 410);
     const existingId = typeof body.mobileReceiverId === "string" ? body.mobileReceiverId : "";
     const existingToken = typeof body.mobileToken === "string" ? body.mobileToken : "";
     let token: string;
@@ -421,7 +524,11 @@ export class PairingRoom extends DurableObject<Env> {
     if (!stored) return json({ error: "not_found" }, 404);
     const authenticated = await this.authorizeSessionReceiver(stored, body);
     if (!authenticated) return json({ error: "unauthorized" }, 401);
-    if (body.attemptId !== undefined && body.attemptId !== stored.web.id) {
+    if (body.role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
+    if (attemptDoesNotMatch(this.env, body.attemptId, stored.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
     const session = await this.ctx.storage.transaction(async (transaction) => {
@@ -529,6 +636,10 @@ export class PairingRoom extends DurableObject<Env> {
     const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ?? "";
     const receiver = role === "web" ? session.web : role === "mobile" ? session.mobile : undefined;
     if (!receiver || receiver.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+    if (role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
     const attemptId = request.headers.get("x-qr-pair-attempt");
     if (attemptId !== null && attemptId !== session.web.id) return json({ error: "pair_attempt_changed" }, 409);
     if (session.revokeRequestedAt !== undefined && !session.revokePersisted) {
@@ -550,6 +661,8 @@ export class PairingRoom extends DurableObject<Env> {
   private async createHandoff(body: Record<string, unknown>) {
     const data = validatePayload(body.data);
     if (!data) return json({ error: "invalid_payload" }, 400);
+    const policy = await mobileReleaseDecision(this.env);
+    if (policy.status !== "allowed") return mobileReleaseDenial(policy);
     const now = Date.now();
     const event = { id: crypto.randomUUID(), data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
     const saved = await this.ctx.storage.transaction(async (transaction) => {
@@ -572,29 +685,31 @@ export class PairingRoom extends DurableObject<Env> {
     });
     if ("error" in saved) return json({ error: saved.error }, saved.status);
     const { session } = saved;
-    const webCount = this.ctx.getWebSockets("web").length;
-    const connectorSockets = webCount > 0
-      ? []
-      : await this.getActiveConnectorSockets(session.web.id).catch(() => []);
-    const route = handoffDeliveryRoute({ web: webCount, connector: connectorSockets.length });
-    if (route === "web") {
-      this.broadcast({ type: "handoff", event: publicEvent(event) }, "web");
-    } else if (route === "connector") {
-      const message = JSON.stringify({ type: "handoff", eventId: event.id });
-      let sent = false;
-      for (const socket of connectorSockets) {
-        try {
-          socket.send(message);
-          sent = true;
-        } catch {
-          socket.close(1001, "socket unavailable");
-        }
+    const accepted = () => json({ event: publicEvent(event) }, 201);
+    if (policy.revision !== null && !await this.canDeliverHandoff(policy.revision)) return accepted();
+
+    const webMessage = { type: "handoff", event: publicEvent(event) };
+    if (this.broadcast(webMessage, "web")) return accepted();
+
+    const connectorSockets = await this.getActiveConnectorSockets(session.web.id).catch(() => []);
+    if (policy.revision !== null && !await this.canDeliverHandoff(policy.revision)) return accepted();
+    if (this.broadcast(webMessage, "web")) return accepted();
+
+    const connectorMessage = JSON.stringify({ type: "handoff", eventId: event.id });
+    let sentToConnector = false;
+    for (const socket of connectorSockets) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
+      try {
+        socket.send(connectorMessage);
+        sentToConnector = true;
+      } catch {
+        socket.close(1001, "socket unavailable");
       }
-      if (!sent) this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
-    } else {
-      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event));
     }
-    return json({ event: publicEvent(event) }, 201);
+    if (!sentToConnector) {
+      this.ctx.waitUntil(this.dispatchHandoffPush(session.web.id, session.code, event, policy.revision));
+    }
+    return accepted();
   }
 
   private async acknowledgeHandoff(request: Request, body: Record<string, unknown>) {
@@ -648,6 +763,13 @@ export class PairingRoom extends DurableObject<Env> {
     }
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
+    if (body.role === "mobile") {
+      const blocked = await rejectMobileRelease(this.env);
+      if (blocked) return blocked;
+    }
+    if (!expected && attemptDoesNotMatch(this.env, body.attemptId, session.web.id)) {
+      return json({ error: "pair_attempt_changed" }, 409);
+    }
     const revoking = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       if (current?.web.id !== session.web.id || current.mobile?.id !== session.mobile?.id
@@ -739,18 +861,78 @@ export class PairingRoom extends DurableObject<Env> {
     const session = await this.getSession();
     if (new URL(request.url).pathname === "/connector-ws") return this.connectorSocket(request, session);
     const token = request.headers.get("x-qr-web-token") ?? "";
-    if (!session || session.status !== "paired" || session.web.tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
-    this.ctx.acceptWebSocket(server, ["web"]);
-    server.serializeAttachment({ role: "web" });
-    server.send(JSON.stringify({ type: "state", status: session.status, phrase: session.phrase, expiresAt: session.expiresAt, mobileLabel: session.mobile?.label ?? null, webConfirmed: session.web.confirmed, mobileConfirmed: session.mobile?.confirmed ?? false }));
-    return new Response(null, { status: 101, webSocket: client });
+    const sourceKey = request.headers.get("x-qr-web-socket-source") ?? "";
+    if (!session || session.status !== "paired" || !token || !sourceKey) return json({ error: "unauthorized" }, 401);
+    const digest = await hashToken(token);
+    if (session.web.tokenHash !== digest) return json({ error: "unauthorized" }, 401);
+    if (this.webSocketCount() >= webSocketRoomLimit) return webSocketUnavailable();
+
+    const owner = { id: crypto.randomUUID(), code: session.code, receiverId: session.web.id };
+    this.pendingWebSockets.add(owner.id);
+    let acceptedSocket: WebSocket | undefined;
+    let reserved = false;
+    try {
+      reserved = await reserveWebSocket(this.env.DB, owner, digest, sourceKey, Date.now());
+      if (!reserved) return webSocketUnavailable();
+      const current = await this.getSession();
+      if (!this.pendingWebSockets.has(owner.id) || !current || current.status !== "paired"
+          || current.web.id !== owner.receiverId || current.web.tokenHash !== digest
+          || this.webSocketCount() > webSocketRoomLimit) return webSocketUnavailable();
+
+      const [client, server] = Object.values(new WebSocketPair());
+      this.ctx.acceptWebSocket(server, ["web", owner.id]);
+      acceptedSocket = server;
+      server.serializeAttachment({ role: "web", leaseId: owner.id, code: owner.code } satisfies WebAttachment);
+      server.send(JSON.stringify({ type: "state", status: current.status, phrase: current.phrase, expiresAt: current.expiresAt, mobileLabel: current.mobile?.label ?? null, webConfirmed: current.web.confirmed, mobileConfirmed: current.mobile?.confirmed ?? false }));
+      return new Response(null, { status: 101, webSocket: client });
+    } catch {
+      if (acceptedSocket?.readyState === WebSocket.OPEN) acceptedSocket.close(1011, "connection unavailable");
+      return webSocketUnavailable();
+    } finally {
+      this.pendingWebSockets.delete(owner.id);
+      if (reserved && !acceptedSocket) this.ctx.waitUntil(releaseWebSocket(this.env.DB, owner.id, owner.code));
+    }
+  }
+
+  private webSocketCount(): number {
+    return this.pendingWebSockets.size + this.ctx.getWebSockets("web")
+      .filter(socket => socket.readyState !== WebSocket.CLOSED).length;
+  }
+
+  private closeLegacyWebSockets(): void {
+    if (this.checkedLegacyWebSockets) return;
+    this.checkedLegacyWebSockets = true;
+    for (const socket of this.ctx.getWebSockets("web")) {
+      const attachment = socket.deserializeAttachment() as WebAttachment | null;
+      if (!attachment?.leaseId && socket.readyState === WebSocket.OPEN) socket.close(1001, "connection updated");
+    }
+  }
+
+  private async retireWebSocket(id: string, code: string): Promise<Response> {
+    this.pendingWebSockets.delete(id);
+    const sockets = this.ctx.getWebSockets(id).filter(socket => socket.readyState !== WebSocket.CLOSED);
+    for (const socket of sockets) {
+      if (socket.readyState === WebSocket.OPEN) socket.close(1001, "connection finished");
+    }
+    if (sockets.length === 0) await releaseWebSocket(this.env.DB, id, code);
+    return new Response(null, { status: 204 });
+  }
+
+  async webSocketClose(socket: WebSocket) {
+    const attachment = socket.deserializeAttachment() as WebAttachment | null;
+    if (attachment?.role !== "web" || !attachment.leaseId || !attachment.code) return;
+    if (socket.readyState === WebSocket.CLOSED) {
+      await releaseWebSocket(this.env.DB, attachment.leaseId, attachment.code);
+    } else {
+      await scheduleWebSocketRetirement(this.env.DB, attachment.leaseId, attachment.code, Date.now());
+    }
   }
 
   async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
+    this.closeLegacyWebSockets();
     if (typeof message !== "string") return socket.close(1003, "text only");
-    const attachment = socket.deserializeAttachment() as ConnectorAttachment | { role: "web" } | null;
+    const attachment = socket.deserializeAttachment() as ConnectorAttachment | WebAttachment | null;
+    if (attachment?.role === "web" && !attachment.leaseId) return socket.close(1001, "connection updated");
     if (attachment?.role !== "connector" || socket.readyState !== WebSocket.OPEN) return;
     const approvedExtension = approvedConnectorExtension(this.env);
     if (approvedExtension === "") return socket.close(1008, "connector unavailable");
@@ -886,12 +1068,22 @@ export class PairingRoom extends DurableObject<Env> {
     });
   }
 
-  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent) {
+  private async canDeliverHandoff(revision: number | null): Promise<boolean> {
+    if (revision === null) return this.env.MOBILE_RELEASE_CONTROL_ENABLED !== "true";
+    const active = await mobileReleaseDecision(this.env);
+    return active.status === "allowed" && active.revision === revision;
+  }
+
+  private async dispatchHandoffPush(receiverId: string, code: string, event: HandoffEvent, revision: number | null) {
+    if (!await this.canDeliverHandoff(revision)) return;
     const deadline = Date.now() + PUSH_DELIVERY_MS;
     const channels = await this.env.DB.prepare("SELECT ch.id, ch.endpoint, ch.p256dh, ch.auth, ch.kind, ch.updated_at FROM receiver_delivery_channels ch LEFT JOIN receiver_connectors c ON ch.connector_id = c.id WHERE ch.receiver_id = ? AND ch.revoked_at IS NULL AND (ch.kind = 'web_push' OR (c.extension_id <> '' AND c.extension_id = COALESCE(?, c.extension_id) AND c.revoked_at IS NULL)) ORDER BY CASE ch.kind WHEN 'extension_push' THEN 0 ELSE 1 END, ch.updated_at DESC, ch.id LIMIT ?").bind(receiverId, approvedConnectorExtension(this.env), MAX_WEB_PUSH_CHANNELS + 1).all<DeliveryChannel>();
     await deliverHandoffPush(
       channels.results,
-      (channel, deadline) => sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt, deadline),
+      async (channel, deadline) => {
+        if (!await this.canDeliverHandoff(revision)) return { sent: false };
+        return sendHandoffPush(channel, { publicKey: this.env.VAPID_PUBLIC_KEY, privateKey: this.env.VAPID_PRIVATE_KEY, subject: this.env.VAPID_SUBJECT }, event.id, code, event.expiresAt, deadline);
+      },
       async (channel) => { await this.env.DB.prepare("UPDATE receiver_delivery_channels SET revoked_at = ? WHERE id = ? AND receiver_id = ? AND updated_at = ? AND revoked_at IS NULL").bind(Date.now(), channel.id, receiverId, channel.updated_at).run(); },
       deadline
     );
@@ -900,13 +1092,21 @@ export class PairingRoom extends DurableObject<Env> {
   private broadcast(message: Record<string, unknown>, tag?: string) {
     const encoded = JSON.stringify(message);
     const connectorDisabled = approvedConnectorExtension(this.env) === "";
+    let sent = false;
     for (const socket of this.ctx.getWebSockets(tag)) {
+      if (socket.readyState !== WebSocket.OPEN) continue;
       if (connectorDisabled && (socket.deserializeAttachment() as ConnectorAttachment | null)?.role === "connector") {
         socket.close(1008, "connector unavailable");
         continue;
       }
-      try { socket.send(encoded); } catch { socket.close(1001, "socket unavailable"); }
+      try {
+        socket.send(encoded);
+        sent = true;
+      } catch {
+        socket.close(1001, "socket unavailable");
+      }
     }
+    return sent;
   }
 
   private async requirePendingSession() {
@@ -927,6 +1127,7 @@ export class PairingRoom extends DurableObject<Env> {
     const mobile = session.mobile;
     if (!mobile) return false;
     const now = Date.now();
+    const legacyCommitOpen = "NOT EXISTS (SELECT 1 FROM mobile_enrollment_retention WHERE singleton = 1 AND legacy_drained_at > 0)";
     const quotaAvailable = `NOT EXISTS(
       SELECT 1 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
       WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
@@ -945,6 +1146,7 @@ export class PairingRoom extends DurableObject<Env> {
             AND (r.token_hash <> proposed.web_hash OR r.kind <> 'web' OR r.revoked_at IS NOT NULL))
           AND NOT EXISTS (SELECT 1 FROM receivers r WHERE r.id = proposed.mobile_id
             AND (r.token_hash <> proposed.mobile_hash OR r.kind <> 'mobile' OR r.revoked_at IS NOT NULL))
+          AND ${legacyCommitOpen}
           AND ${quotaAvailable}
       )
       INSERT INTO receivers (id, token_hash, kind, label, created_at)
@@ -960,6 +1162,7 @@ export class PairingRoom extends DurableObject<Env> {
         WHERE w.id = ? AND w.token_hash = ? AND w.kind = 'web' AND w.revoked_at IS NULL
           AND m.id = ? AND m.token_hash = ? AND m.kind = 'mobile' AND m.revoked_at IS NULL
           AND NOT EXISTS (SELECT 1 FROM pairings WHERE id = ?)
+          AND ${legacyCommitOpen}
           AND ${quotaAvailable}`)
         .bind(session.code, now, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash,
           session.code, mobile.id, MAX_ACTIVE_PAIRINGS - 1),
@@ -985,17 +1188,42 @@ export class PairingRoom extends DurableObject<Env> {
 
 }
 
+async function retireWebSockets(env: Env, now: number): Promise<void> {
+  const retirements = await claimWebSocketRetirements(env.DB, now);
+  const retired = await Promise.allSettled(retirements.map(async (owner) => {
+    const response = await pairStub(env, owner.code).fetch("https://pair.internal/retire-web-socket", jsonRequest(owner));
+    if (!response.ok) throw new Error("web_socket_retirement_unavailable");
+  }));
+  if (retired.some(result => result.status === "rejected")) throw new Error("web_socket_retirement_incomplete");
+}
+
 export default {
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    if (env.PAIR_ADMISSION_PROTOTYPE === "true") {
-      const housekeeping = await Promise.allSettled([
-        clearRetiredAdmissionSlots(env.DB, controller.scheduledTime),
-        reconcileReservedRooms(env, controller.scheduledTime),
-      ]);
-      if (housekeeping.some(result => result.status === "rejected")) {
-        throw new Error("pair_admission_housekeeping_incomplete");
+    const socketRetirements = retireWebSockets(env, controller.scheduledTime);
+    const housekeepAdmission = env.PAIR_ADMISSION_PROTOTYPE === "true"
+      ? [clearRetiredAdmissionSlots(env.DB, controller.scheduledTime), reconcileReservedRooms(env, controller.scheduledTime)]
+      : [];
+    if (pairCollectionEnabled(env)) housekeepAdmission.push(collectClosedPairs(env, controller.scheduledTime));
+    if (env.PAIR_ADMISSION_PROTOTYPE === "true" && env.PAIR_REQUIRE_ATTEMPT_ID === "true") {
+      housekeepAdmission.push(expireRetiredPairReceipts(env.DB, controller.scheduledTime));
+      if (env.PAIR_MOBILE_EXPIRY_ENABLED === "true") {
+        housekeepAdmission.push(expireIdleMobileEnrollments(env.DB, controller.scheduledTime));
       }
     }
+    const legacyDrain = env.WEB_SOCKET_LEGACY_DRAIN === "true"
+      ? drainLegacyWebSockets(env.DB, async (code) => {
+        const response = await pairStub(env, code).fetch("https://pair.internal/check-legacy-web-sockets", jsonRequest({}));
+        if (response.status === 409) return false;
+        if (response.status !== 204) throw new Error("legacy_web_socket_check_unavailable");
+        return true;
+      })
+      : Promise.resolve();
+    const results = await Promise.allSettled([socketRetirements, legacyDrain, ...housekeepAdmission]);
+    if (results.slice(2).some(result => result.status === "rejected")) {
+      throw new Error("pair_admission_housekeeping_incomplete");
+    }
+    if (results[0].status === "rejected") throw results[0].reason;
+    if (results[1].status === "rejected") throw results[1].reason;
   },
 
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -1005,11 +1233,24 @@ export default {
     }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
+    if (request.method === "GET" && url.pathname === "/api/v1/mobile/release-policy") {
+      return withCors(json(await mobileReleaseDecision(env)), request);
+    }
 
     const createRequest = request.method === "POST" && url.pathname === "/api/v1/pairs";
     let admissionEpoch: number | undefined;
     const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     const action = match?.[2]?.toLowerCase() ?? "";
+    const mobileOperation = request.method === "GET" && url.pathname === "/api/v1/mobile/devices"
+      || request.method === "POST" && (
+        action === "claim" || url.pathname === "/api/v1/mobile/label"
+        || url.pathname === "/api/v1/handoffs" || url.pathname === "/api/v1/handoffs/status"
+      );
+    if (mobileOperation) {
+      const blocked = await rejectMobileRelease(env);
+      if (blocked) return withCors(blocked, request);
+    }
+
     const connectorRequest = url.pathname === "/api/v1/connector-links/claim"
       || CONNECTOR_CONNECTION_ACTIONS.has(action)
       || ((action === "ack" || action === "events")
@@ -1104,7 +1345,7 @@ export default {
           const slot = await readAdmissionSlot(env.DB, code);
           if (slot) {
             const result = action === "status"
-              ? await reservedPairStatus(request, slot, webToken)
+              ? await reservedPairStatus(request, env, slot, webToken)
               : action === "claim" ? await claimReservedPair(request, env, slot)
                 : action === "revoke" ? await revokeReservedPair(request, env, slot, webToken)
                   : await confirmReservedPair(request, env, slot, webToken);
@@ -1164,6 +1405,16 @@ export default {
         headers.set("authorization", `Bearer ${webToken}`);
         headers.set("x-qr-role", "web");
       }
+      if (action === "ws" && request.method === "GET") {
+        if (request.headers.get("Upgrade") !== "websocket") return withCors(json({ error: "upgrade_required" }, 426), request);
+        const origin = request.headers.get("Origin");
+        if (origin && origin !== url.origin) return withCors(json({ error: "unauthorized" }, 401), request);
+        if (!await webMembership(env, code, webToken)) return withCors(json({ error: "unauthorized" }, 401), request);
+        const source = webSocketSource(request.headers.get("CF-Connecting-IP"));
+        const sourceKey = await hashToken(source);
+        if (!await consumeRate(env, `web-socket:source:${sourceKey}`)) return withCors(webSocketUnavailable(), request);
+        headers.set("x-qr-web-socket-source", sourceKey);
+      }
       if ((action === "ws" || action === "ack") && webToken) headers.set("x-qr-web-token", webToken);
       let forwardedBody: BodyInit | null | undefined = request.method === "GET" ? undefined : request.body;
       if ((action === "confirm" || action === "revoke") && webToken && !bearerToken(request)) {
@@ -1175,6 +1426,17 @@ export default {
       const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody });
       const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
       const response = await room.fetch(forwarded);
+      if (response.status === 404 && ((action === "status" && request.method === "GET") || revokeRequest)) {
+        try {
+          const retired = await retiredPairResponse(env, code, request, webToken, revokeRequest);
+          if (retired) {
+            return revokeRequest && webToken && !bearerToken(request)
+              ? clearPairCookie(retired, request, code) : withCors(retired, request);
+          }
+        } catch {
+          return withCors(json({ error: "pairing_retry_pending" }, 503), request);
+        }
+      }
       if (action === "status" && response.ok) {
         const status = await response.clone().json<{ status: string; attemptId?: string; receiverId?: string }>();
         if (status.status === "revoked") {
@@ -1370,7 +1632,12 @@ async function mobileDevices(request: Request, env: Env) {
   if (!token) return json({ error: "unauthorized" }, 401);
   const mobile = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(await hashToken(token)).first<{ id: string }>();
   if (!mobile) return json({ error: "unauthorized" }, 401);
-  const devices = await env.DB.prepare("SELECT p.id, r.label, p.created_at AS createdAt FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL ORDER BY p.created_at DESC").bind(mobile.id).all<{ id: string; label: string; createdAt: number }>();
+  const devices = await env.DB.prepare(`
+    SELECT p.id, p.web_receiver_id AS attemptId, r.label, p.created_at AS createdAt
+    FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
+    WHERE p.mobile_receiver_id = ? AND p.revoked_at IS NULL AND r.revoked_at IS NULL
+    ORDER BY p.created_at DESC
+  `).bind(mobile.id).all<{ id: string; attemptId: string; label: string; createdAt: number }>();
   return json({ deviceCount: devices.results.length, devices: devices.results });
 }
 
@@ -1545,7 +1812,7 @@ async function revokePersistedPair(env: Env, code: string, generation: { webId: 
   return results[5].results.length === 1;
 }
 
-async function reservedPairStatus(request: Request, slot: AdmissionSlotLookup, webToken: string): Promise<Response> {
+async function reservedPairStatus(request: Request, env: Env, slot: AdmissionSlotLookup, webToken: string): Promise<Response> {
   const bearer = bearerToken(request);
   const role = bearer ? request.headers.get("x-qr-role") : webToken ? "web" : null;
   const isWeb = role === "web";
@@ -1553,6 +1820,10 @@ async function reservedPairStatus(request: Request, slot: AdmissionSlotLookup, w
   const tokenHash = isWeb ? slot.tokenHash : slot.mobileHash;
   const token = bearer || webToken;
   if (!token || !id || !tokenHash || tokenHash !== await hashToken(token)) return json({ error: "unauthorized" }, 401);
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   const attemptId = request.headers.get("x-qr-pair-attempt");
   if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
   if (slot.roomInitializationPending === 1) return json({ error: "pairing_retry_pending" }, 503);
@@ -1602,8 +1873,12 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
   const token = useCookie ? webToken : typeof body.token === "string" ? body.token : "";
   const digest = await hashToken(token);
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
-  if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
+  if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
     .catch((error: unknown) => {
       if (!pairStorageAtCapacity(error)) throw error;
@@ -1634,8 +1909,12 @@ async function revokeReservedPair(request: Request, env: Env, slot: AdmissionSlo
   if (!token || await hashToken(token) !== (role === "web" ? slot.tokenHash : slot.mobileHash)) {
     return json({ error: "unauthorized" }, 401);
   }
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
   const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
-  if (attemptId !== null && attemptId !== slot.receiverId) return json({ error: "pair_attempt_changed" }, 409);
+  if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   if (!slot.mobileId || slot.webConfirmed !== 1 || slot.mobileConfirmed !== 1) return json({ error: "not_paired" }, 409);
   const identity: RoomInitialization = {
     code: slot.code, slotId: slot.id, generation: slot.generation, webId: slot.receiverId, mobileId: slot.mobileId,
@@ -1704,7 +1983,53 @@ async function createReservedWebPair(
   return withCors(pairingCreationUnavailable(), request);
 }
 
+function attemptDoesNotMatch(env: Env, attemptId: unknown, expected: string) {
+  return (env.PAIR_REQUIRE_ATTEMPT_ID === "true" || (attemptId !== null && attemptId !== undefined))
+    && attemptId !== expected;
+}
+
+function pairCollectionEnabled(env: Env) {
+  return env.PAIR_COLLECTION_ENABLED === "true" && env.PAIR_REQUIRE_ATTEMPT_ID === "true"
+    && env.PAIR_ADMISSION_PROTOTYPE === "true";
+}
+
+async function collectClosedPairs(env: Env, now: number) {
+  const candidates = await retiredPairCandidates(env.DB, now - PAIR_COLLECTION_GRACE_MS, now);
+  const results = await Promise.allSettled(candidates.results.map(async pair => {
+    if (!await claimPairCollection(env.DB, pair, now, now + PAIR_COLLECTION_RETRY_MS)) return;
+    const disposition = await pairStub(env, pair.code).fetch("https://pair.internal/retire-closed-pair", jsonRequest(pair));
+    if (disposition.status === 409) return;
+    if (disposition.status !== 204) throw new Error("pair_collection_unavailable");
+    await collectRetiredPair(env.DB, pair, now + PAIR_RECEIPT_TTL_MS);
+  }));
+  if (results.some(result => result.status === "rejected")) throw new Error("pair_collection_incomplete");
+}
+
+function webSocketUnavailable() {
+  return new Response(JSON.stringify({ error: "connection_unavailable" }), {
+    status: 429, headers: { ...JSON_HEADERS, "retry-after": "15" },
+  });
+}
+
 function pairStub(env: Env, code: string) { return env.PAIR_DO.get(env.PAIR_DO.idFromName(`pair:${code}`)); }
+
+async function retiredPairResponse(env: Env, code: string, request: Request, webToken: string, revoke: Request | null) {
+  const bearer = bearerToken(request);
+  const body = revoke ? await revoke.json<Record<string, unknown>>().catch(() => null) : null;
+  if (revoke && !body) return null;
+  const role = body ? body.role : bearer ? request.headers.get("x-qr-role") : "web";
+  const token = body ? body.token : bearer || webToken;
+  const attemptId = body?.attemptId ?? request.headers.get("x-qr-pair-attempt");
+  if ((role !== "web" && role !== "mobile") || typeof token !== "string" || !token
+      || (attemptId !== null && typeof attemptId !== "string")) return null;
+  const retired = await retiredPairForCredential(env.DB, code, role, token, attemptId);
+  if (!retired) return null;
+  if (role === "mobile") {
+    const blocked = await rejectMobileRelease(env);
+    if (blocked) return blocked;
+  }
+  return revoke ? json({ status: "revoked" }) : revokedPairStatus(code, retired.attemptId, retired.receiverId);
+}
 
 function revokedPairStatus(code: string, attemptId?: string, receiverId?: string): Response {
   return json({ status: "revoked", code, attemptId, receiverId });
