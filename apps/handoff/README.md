@@ -62,3 +62,13 @@ D1 counts retained pairing and receiver rows, including revoked rows. Migration 
 Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
 
 The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
+
+## Web inbox connection budgets
+
+Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.
+
+The one-minute Worker schedule starts retiring leases after 15 minutes and processes at most 24 at a time. It releases a lease when the matching socket is closed or absent after its pending admission has been invalidated. A closing socket still consumes capacity. Apply the lease schema before deploying the Worker. The first request, alarm, or message on an older room closes pre-budget sockets. Verify older room convergence separately before treating the numerical ceiling as covering pre-deployment connections.
+
+### Retire pre-budget connections
+
+Migration 0006 adds a resumable pass over the retained D1 pairing room IDs. After the lease-enforcing Worker is active and older versions have drained, enable `WEB_SOCKET_LEGACY_DRAIN`. Each scheduled tick checks at most eight known rooms. A room with an old socket still closing holds the cursor. A room with only leased or closed sockets can advance it. The pass does not remove pairing data or close leased sockets. Read `web_socket_legacy_rollout.completed` to confirm that the known D1 room pass finished. Disable the setting to pause the pass.
