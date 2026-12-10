@@ -216,7 +216,7 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await expect(interrupted.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
     await expect(conflicting.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
     await expect(unknown.inspectHistoricalRetention('diagnose')).resolves.toBe('unrecognized_session');
-    await expect(extraStorage.inspectHistoricalRetention('diagnose')).resolves.toBe('unrecognized_storage');
+    await expect(extraStorage.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_events');
     await expect(mismatch.inspectHistoricalRetention('diagnose')).resolves.toBe('mismatched_room');
     await expect(rate.inspectHistoricalRetention('diagnose')).resolves.toBe('rate');
     await expect(historical.inspectHistoricalRetention('diagnose')).resolves.toBe('eligible');
@@ -267,6 +267,77 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       expect(sockets[0].readyState).toBe(WebSocket.OPEN);
       sockets[0].close();
     });
+  });
+
+  it('clears only unreferenced expired event-only storage while admission is disabled', async () => {
+    const emptyEvents = env.PAIR_DO.getByName('pair:ABC2D3EF');
+    const expiredEvents = env.PAIR_DO.getByName('pair:CDE4F5GH');
+    const liveEvents = env.PAIR_DO.getByName('pair:FGH5J6KL');
+    const referenced = env.PAIR_DO.getByName('pair:JKL6M7NP');
+    const active = env.PAIR_DO.getByName('pair:DEG5HK3Q');
+    const malformed = env.PAIR_DO.getByName('pair:NPR7T8UV');
+    const ordinaryAlarm = env.PAIR_DO.getByName('pair:PRT8U9VW');
+    const now = Date.now();
+    const expired = [{ id: 'fixture-event', data: 'fixture', createdAt: now - 60_000, expiresAt: now - 100 }];
+    const future = [{ ...expired[0], expiresAt: now + 60_000 }];
+    for (const [room, events] of [
+      [emptyEvents, []], [expiredEvents, expired], [liveEvents, future],
+      [referenced, expired], [active, expired], [malformed, [{ expiresAt: 1 }]],
+    ] as const) {
+      await runInDurableObject(room, async (_, state) => {
+        await state.storage.put('handoff-events', events);
+      });
+    }
+    await env.DB.batch([
+      env.DB.prepare(`
+        INSERT INTO receivers (id, kind, token_hash, label, created_at)
+        VALUES ('active-web', 'web', 'fixture', 'Test PC', ?), ('active-mobile', 'mobile', 'fixture', 'Test phone', ?)
+      `).bind(now, now),
+      env.DB.prepare(`
+        INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at)
+        VALUES ('DEG5HK3Q', 'active-web', 'active-mobile', ?)
+      `).bind(now),
+      env.DB.prepare('UPDATE pair_invitation_policy SET required=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_claims_closed=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1 WHERE singleton=1'),
+    ]);
+    await expect(expiredEvents.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_events');
+    await expect(expiredEvents.inspectHistoricalRetention('cleanup-events')).resolves.toBe('unavailable');
+    await runInDurableObject(expiredEvents, async (_, state) => {
+      expect(await state.storage.get('handoff-events')).toEqual(expired);
+    });
+
+    await env.DB.prepare('UPDATE pair_admission_state SET enabled=0 WHERE singleton=1').run();
+    await env.DB.prepare(`
+      INSERT INTO retired_pair_receipts (code, web_id, mobile_id, web_hash, mobile_hash, revoked_at, expires_at)
+      VALUES ('JKL6M7NP','web','phone','fixture','fixture',?,?)
+    `).bind(now - 1, now + 60_000).run();
+    await expect(referenced.inspectHistoricalRetention('diagnose')).resolves.toBe('referenced_events');
+    await expect(referenced.inspectHistoricalRetention('cleanup-events')).resolves.toBe('protected');
+    await expect(active.inspectHistoricalRetention('diagnose')).resolves.toBe('active_inconsistent');
+    await expect(active.inspectHistoricalRetention('cleanup-events')).resolves.toBe('protected');
+    await expect(liveEvents.inspectHistoricalRetention('cleanup-events')).resolves.toBe('live_events');
+    await expect(malformed.inspectHistoricalRetention('cleanup-events')).resolves.toBe('unrecognized_storage');
+    await expect(expiredEvents.inspectHistoricalRetention('cleanup-events')).resolves.toBe('cleared');
+    await expect(emptyEvents.inspectHistoricalRetention('cleanup-events')).resolves.toBe('cleared');
+    await expect(expiredEvents.inspectHistoricalRetention('cleanup-events')).resolves.toBe('empty');
+    await expect(expiredEvents.inspectHistoricalRetention('diagnose')).resolves.toBe('empty');
+    await runInDurableObject(ordinaryAlarm, async (_, state) => {
+      await state.storage.put('handoff-events', expired);
+      await state.storage.setAlarm(now + 60_000);
+    });
+    expect(await runDurableObjectAlarm(ordinaryAlarm)).toBe(true);
+    await runInDurableObject(ordinaryAlarm, async (_, state) => {
+      expect(await state.storage.get('handoff-events')).toBeUndefined();
+    });
+    await runInDurableObject(malformed, async (_, state) => {
+      await state.storage.setAlarm(now + 60_000);
+    });
+    expect(await runDurableObjectAlarm(malformed)).toBe(true);
+    await runInDurableObject(malformed, async (_, state) => {
+      expect(await state.storage.get('handoff-events')).toEqual([{ expiresAt: 1 }]);
+    });
+    await env.DB.prepare("DELETE FROM retired_pair_receipts WHERE code='JKL6M7NP'").run();
   });
 
   it('requires an invitation and consumes it with exactly one committed reservation', async () => {
