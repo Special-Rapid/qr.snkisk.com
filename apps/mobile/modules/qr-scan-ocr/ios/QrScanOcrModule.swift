@@ -2,11 +2,51 @@ import ExpoModulesCore
 import Foundation
 import Vision
 
+private let controlScanRequestKey = "qr-scan.control.image-scan-request"
+private let controlScanNotification = Notification.Name("QRScanControlImageScanRequested")
+private let controlScanRequestMaximumAge: TimeInterval = 60
+
 public class QrScanOcrModule: Module {
   private let sharedImages = SharedImageStorage.appGroupStorage()
+  private let sharedImageCleanupQueue = DispatchQueue(label: "com.snkisk.qrscan.shared-image-cleanup", qos: .utility)
+
+  private func pruneExpiredSharedImages() {
+    guard let sharedImages else { return }
+    sharedImageCleanupQueue.async {
+      sharedImages.pruneExpired()
+    }
+  }
+
+  @objc private func handleControlScanRequest(_ notification: Notification) {
+    sendEvent("onControlScanRequested")
+  }
 
   public func definition() -> ModuleDefinition {
     Name("QrScanOcr")
+
+    Events("onControlScanRequested")
+
+    OnCreate { pruneExpiredSharedImages() }
+    OnAppBecomesActive { pruneExpiredSharedImages() }
+
+    OnStartObserving("onControlScanRequested") {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(handleControlScanRequest(_:)), name: controlScanNotification, object: nil
+      )
+    }
+
+    OnStopObserving("onControlScanRequested") {
+      NotificationCenter.default.removeObserver(self, name: controlScanNotification, object: nil)
+    }
+
+    AsyncFunction("takeControlScanRequest") { () -> Double? in
+      let defaults = UserDefaults.standard
+      guard let requestedAt = defaults.object(forKey: controlScanRequestKey) as? Date else { return nil }
+      defaults.removeObject(forKey: controlScanRequestKey)
+      let age = Date().timeIntervalSince(requestedAt)
+      guard age >= 0 && age < controlScanRequestMaximumAge else { return nil }
+      return requestedAt.addingTimeInterval(controlScanRequestMaximumAge).timeIntervalSince1970 * 1_000
+    }.runOnQueue(.main)
 
     AsyncFunction("recognizeUrlText") { (uri: String) -> [String: Any] in
       guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
@@ -89,6 +129,15 @@ public class QrScanOcrModule: Module {
         result["previewUri"] = QrScanImageDecoder.previewDataURI(for: cgImage)
       }
       return result
+    }
+
+    AsyncFunction("listPendingSharedImages") { () -> [[String: Any]] in
+      guard let storage = self.sharedImages else {
+        throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "Shared image storage is unavailable.")
+      }
+      return try storage.pendingImages().map {
+        ["token": $0.token, "sharedAt": $0.sharedAt.timeIntervalSince1970 * 1_000]
+      }
     }
 
     AsyncFunction("consumeSharedImage") { (token: String) -> String in

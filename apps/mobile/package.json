@@ -39,6 +39,7 @@
     "@types/react": "~19.2.2",
     "eslint": "^9.0.0",
     "eslint-config-expo": "~57.0.1",
+    "expo-doctor": "1.20.6",
     "pngjs": "7.0.0",
     "typescript": "~6.0.3"
   },
@@ -52,7 +53,7 @@
     "typecheck:eslint-config": "tsc --project tsconfig.eslint.json --noEmit",
     "test": "node --test test/**/*.test.mts",
     "check": "npm run lint && npm run typecheck && npm test",
-    "doctor": "npx expo-doctor",
+    "doctor": "node ./node_modules/expo-doctor/bin/expo-doctor.js",
     "prepare:assets": "node ../../tooling/prepare-build-assets.mjs --native",
     "prestart": "npm run prepare:assets",
     "preandroid": "npm run prepare:assets",

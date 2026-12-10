@@ -1,8 +1,21 @@
 import Darwin
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 final class SharedImageStorage {
+  struct PendingImage {
+    let token: String
+    let sharedAt: Date
+  }
+
   static let maximumImageBytes = 24 * 1024 * 1024
+  static let readableImageTypes = Set(
+    (CGImageSourceCopyTypeIdentifiers() as? [String] ?? []).filter {
+      UTType($0)?.conforms(to: .image) == true
+    }
+  )
+  private static let maximumSourcePixels = 32_000_000
   private static let maximumPendingImages = 4
   private static let maximumStoredBytes = 64 * 1024 * 1024
   private static let maximumAge: TimeInterval = 5 * 60
@@ -24,6 +37,24 @@ final class SharedImageStorage {
       .map { SharedImageStorage(directory: $0.appendingPathComponent("shared-images", isDirectory: true)) }
   }
 
+  static func imageSourceForDecoding(at url: URL) -> (source: CGImageSource, index: Int)? {
+    let options = [kCGImageSourceShouldCache: false] as CFDictionary
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+          let imageType = CGImageSourceGetType(source) as String?,
+          readableImageTypes.contains(imageType),
+          CGImageSourceGetCount(source) > 0 else { return nil }
+    let index = CGImageSourceGetPrimaryImageIndex(source)
+    guard let properties = CGImageSourceCopyPropertiesAtIndex(source, index, options) as? [String: Any],
+          let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
+          admitsPixelDimensions(width: width, height: height) else { return nil }
+    return (source, index)
+  }
+
+  static func admitsPixelDimensions(width: Int, height: Int) -> Bool {
+    width > 0 && height > 0 && width <= maximumSourcePixels / height
+  }
+
   static func openProviderImage(_ url: URL) throws -> FileHandle {
     let source = try openFile(url, flags: O_RDONLY | O_NONBLOCK)
     let size = try regularFileSize(source)
@@ -31,8 +62,9 @@ final class SharedImageStorage {
     return source
   }
 
-  func store(_ source: FileHandle, clock: () -> Date = Date.init) throws -> String {
+  func store(_ source: FileHandle, clock: () -> Date = Date.init, validate: (URL) throws -> Void = { _ in }) throws -> String {
     try withDirectoryLock {
+      try excludeFromBackup(directory)
       let available = try remainingCapacity(now: clock())
       let byteLimit = min(available, Self.maximumImageBytes)
       let size = try Self.regularFileSize(source)
@@ -45,6 +77,7 @@ final class SharedImageStorage {
         try? output.close()
         try? files.removeItem(at: staging)
       }
+      try excludeFromBackup(staging)
       var written = 0
       while let data = try source.read(upToCount: 64 * 1024), !data.isEmpty {
         guard data.count <= byteLimit - written else { throw CocoaError(.fileWriteOutOfSpace) }
@@ -53,8 +86,16 @@ final class SharedImageStorage {
       }
       guard written > 0 else { throw CocoaError(.fileReadCorruptFile) }
       try output.close()
+      try validate(staging)
       try files.setAttributes([.modificationDate: clock()], ofItemAtPath: staging.path)
-      try files.moveItem(at: staging, to: imageURL(token))
+      let destination = imageURL(token)
+      try files.moveItem(at: staging, to: destination)
+      do {
+        try excludeFromBackup(destination)
+      } catch {
+        try? files.removeItem(at: destination)
+        throw error
+      }
       return token
     }
   }
@@ -66,16 +107,40 @@ final class SharedImageStorage {
       _ = try? remainingCapacity(now: now)
       return try previewLock.withLock {
         let url = imageURL(token)
+        guard try !isExpired(url, now: now) else { throw CocoaError(.fileReadNoSuchFile) }
         if pinnedImages[token] != nil { return url }
         let image = try Self.openFile(url, flags: O_RDONLY | O_NONBLOCK)
         guard try Self.regularFileSize(image) > 0,
-              try !isExpired(url, now: now),
               flock(image.fileDescriptor, LOCK_SH | LOCK_NB) == 0 else {
           throw CocoaError(.fileReadNoSuchFile)
         }
         pinnedImages[token] = image
         return url
       }
+    }
+  }
+
+  func pendingImages(now: Date = Date()) throws -> [PendingImage] {
+    try withDirectoryLock {
+      let entries = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
+      let pending: [PendingImage] = entries.compactMap { url in
+        guard url.pathExtension == "image" else { return nil }
+        let token = url.deletingPathExtension().lastPathComponent
+        guard Self.isToken(token),
+              let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+              let image = try? Self.openFile(url, flags: O_RDONLY | O_NONBLOCK),
+              let bytes = try? Self.regularFileSize(image),
+              bytes > 0, bytes <= Self.maximumImageBytes else { return nil }
+        if now.timeIntervalSince(date) >= Self.maximumAge {
+          _ = try? removeIfUnused(url)
+          return nil
+        }
+        return PendingImage(token: token, sharedAt: date)
+      }
+      return Array(pending.sorted {
+        if $0.sharedAt == $1.sharedAt { return $0.token < $1.token }
+        return $0.sharedAt > $1.sharedAt
+      }.prefix(Self.maximumPendingImages))
     }
   }
 
@@ -86,6 +151,33 @@ final class SharedImageStorage {
     return (try? withDirectoryLock {
       try removeIfUnused(imageURL(token))
     }) ?? false
+  }
+
+  func pruneExpired(now: Date = Date()) {
+    guard files.fileExists(atPath: directory.path) else { return }
+    try? withDirectoryLock {
+      try? excludeFromBackup(directory)
+      guard let entries = files.enumerator(
+        at: directory, includingPropertiesForKeys: nil, options: .skipsSubdirectoryDescendants,
+        errorHandler: { _, _ in true }
+      ) else { return }
+      for case let url as URL in entries where Self.isStoredImage(url) {
+        if (try? isExpired(url, now: now)) == true {
+          _ = try? removeIfUnused(url)
+        }
+        if let attributes = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+           attributes.isRegularFile == true, attributes.isSymbolicLink != true {
+          try? excludeFromBackup(url)
+        }
+      }
+    }
+  }
+
+  private func excludeFromBackup(_ url: URL) throws {
+    var location = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try location.setResourceValues(values)
   }
 
   private func remainingCapacity(now: Date) throws -> Int {
@@ -100,17 +192,7 @@ final class SharedImageStorage {
 
     var count = 0
     var bytes = 0
-    for case let url as URL in entries {
-      let name = url.lastPathComponent
-      let token: String
-      if name.hasSuffix(".image") {
-        token = String(name.dropLast(".image".count))
-      } else if name.hasPrefix("."), name.hasSuffix(".partial") {
-        token = String(name.dropFirst().dropLast(".partial".count))
-      } else {
-        continue
-      }
-      guard Self.isToken(token) else { continue }
+    for case let url as URL in entries where Self.isStoredImage(url) {
       if try isExpired(url, now: now), try removeIfUnused(url) { continue }
 
       let entry = try Self.openFile(url, flags: O_RDONLY | O_NONBLOCK)
@@ -120,6 +202,15 @@ final class SharedImageStorage {
     }
     if let enumerationError { throw enumerationError }
     return count < Self.maximumPendingImages ? Self.maximumStoredBytes - bytes : 0
+  }
+
+  private static func isStoredImage(_ url: URL) -> Bool {
+    let name = url.lastPathComponent
+    if name.hasSuffix(".image") { return isToken(String(name.dropLast(".image".count))) }
+    if name.hasPrefix("."), name.hasSuffix(".partial") {
+      return isToken(String(name.dropFirst().dropLast(".partial".count)))
+    }
+    return false
   }
 
   private func removeIfUnused(_ url: URL) throws -> Bool {

@@ -4,7 +4,7 @@ import test from 'node:test';
 
 const read = (path: string) => readFile(new URL(path, import.meta.url), 'utf8');
 
-test('iOS image sharing and Android one-frame screen capture route only a short-lived token', async () => {
+test('iOS sharing remains local and Android capture remains one frame', async () => {
   const [appConfig, manifest, tile, activity, extension, route, colors, nightColors, strings, japaneseStrings] = await Promise.all([
     read('../app.json'),
     read('../android/app/src/main/AndroidManifest.xml'),
@@ -33,7 +33,8 @@ test('iOS image sharing and Android one-frame screen capture route only a short-
   assert.match(japaneseStrings, /name="quick_settings_reading_body">この端末内でQRコードとURL文字列を探しています/);
   assert.match(extension, /NSExtensionActivationSupportsImageWithMaxCount/);
   assert.match(extension, /com\.apple\.share-services/);
-  assert.match(route, /params\.shareToken = token/);
+  assert.match(route, /Redirect href="\/image-scan"/);
+  assert.match(route, /EXPO_OS === 'android'[\s\S]*params\.shareToken = token/);
   assert.doesNotMatch(activity, /\?data=/);
 });
 
@@ -53,7 +54,11 @@ test('shared-image recognition remains local, covers QR/barcodes and URL text, t
   assert.match(scanner, /retainedShareToken\.current !== shareToken[\s\S]*?deleteSharedImage\(shareToken\)/);
   assert.match(scanner, /<Image source=\{\{ uri: sharedImageUri \}\} resizeMode="contain"/);
   assert.match(scanner, /sharedImageUri \? 'contain' : 'cover'/);
-  assert.match(scanner, /shareToken \|\| captureError \|\| imageUri/);
+  assert.match(scanner, /takeImageForScan\(\)/);
+  assert.match(scanner, /setLocalImage\(null\)/);
+  assert.match(scanner, /EXPO_OS === 'android' \? route\.shareToken/);
+  assert.doesNotMatch(scanner, /route\.imageUri/);
+  assert.match(scanner, /const imageUri = localImage\?\.kind === 'photo'/);
   assert.match(scanner, /selectedImageUri/);
   assert.match(scanner, /imageUri\.startsWith\('file:\/\/'\)/);
   assert.match(scanner, /hasSharedImage = \(typeof shareToken/);
@@ -61,6 +66,7 @@ test('shared-image recognition remains local, covers QR/barcodes and URL text, t
   assert.match(scanner, /consumedImageInput\.current = null/);
   assert.match(scanner, /setSharedImageState\('idle'\)/);
   assert.doesNotMatch(scanner, /startScreenCapture/);
+  assert.equal(scanner.includes('share-fixture:'), false, 'fixture diagnostics belong in the test host');
   assert.match(nativeModule, /consumeSharedImage/);
   assert.match(androidStore, /context\.cacheDir/);
   assert.match(androidStore, /cleanupExpired\(directory\)/);
@@ -72,27 +78,44 @@ test('shared-image recognition remains local, covers QR/barcodes and URL text, t
   assert.match(iosStorage, /containerURL\(forSecurityApplicationGroupIdentifier/);
 });
 
-test('the iOS scanner displays a bounded native preview for imported images', async () => {
-  const [scanner, iosModule] = await Promise.all([
+test('both native scanners display only a bounded preview for imported images', async () => {
+  const [scanner, iosModule, decoder, androidOcr, imagePickerPatch] = await Promise.all([
     read('../src/app/index.tsx'),
     read('../modules/qr-scan-ocr/ios/QrScanOcrModule.swift'),
+    read('../modules/qr-scan-ocr/ios/QrScanImageDecoder.swift'),
+    read('../modules/qr-scan-ocr/android/src/main/java/expo/modules/qrscanocr/QrScanOcrModule.kt'),
+    read('../scripts/security-patches/image-picker-android.json'),
   ]);
-  assert.match(scanner, /if \(process\.env\.EXPO_OS !== 'ios'\) setSharedImageUri\(uri\)/);
-  assert.match(scanner, /if \(process\.env\.EXPO_OS === 'ios'\) \{\s*if \(!recognition\.previewUri\) throw[^\n]+\n\s*setSharedImageUri\(recognition\.previewUri\)/);
+  assert.doesNotMatch(scanner, /setSharedImageUri\(uri\)/);
+  assert.match(scanner, /if \(!recognition\.previewUri\) throw[^\n]+\n\s*setSharedImageUri\(recognition\.previewUri\)/);
+  assert.match(androidOcr, /return decodeUprightBitmap\(snapshot\)/);
+  assert.match(androidOcr, /inSampleSize = sample/);
+  assert.match(androidOcr, /"previewUri" to previewUri/);
+  assert.match(imagePickerPatch, /size > 24L \* 1024 \* 1024/);
   assert.match(iosModule, /result\["previewUri"\] = QrScanImageDecoder\.previewDataURI\(for: cgImage\)/);
+  assert.match(decoder, /SharedImageStorage\.imageSourceForDecoding\(at: url\)/);
 });
 
 test('iOS image selection keeps processing local and enters the existing scanner candidate flow', async () => {
-  const [route, settings, config, info] = await Promise.all([
+  const [route, settings, config, info, shareExtension, storage] = await Promise.all([
     read('../src/app/image-scan.tsx'),
     read('../src/app/settings.tsx'),
     read('../app.json'),
     read('../ios/QRScan/Info.plist'),
+    read('../ios/QRScanShare/ShareViewController.swift'),
+    read('../modules/qr-scan-ocr/ios/SharedImageStorage.swift'),
   ]);
   assert.match(route, /launchImageLibraryAsync/);
   assert.match(route, /mediaTypes: \['images'\]/);
-  assert.match(route, /params: \{ imageUri: uri \}/);
+  assert.doesNotMatch(route, /params: \{ imageUri: uri \}/);
   assert.match(route, /uri\?\.startsWith\('file:\/\/'\)/);
+  assert.match(route, /selectImageForScan\(\{ kind: 'shared', token \}\);\s*router\.replace\('\/'\)/);
+  assert.match(route, /selectImageForScan\(\{ kind: 'photo', uri \}\);\s*router\.replace\('\/'\)/);
+  assert.doesNotMatch(shareExtension, /SharedImageStorage|\.store\(/);
+  assert.match(shareExtension, /ShareImageReader\.read\(url/);
+  assert.match(shareExtension, /\.localOnly: true/);
+  assert.match(storage, /try validate\(staging\)[\s\S]*?try files\.moveItem\(at: staging/);
+  assert.doesNotMatch(shareExtension, /context\.open\(|qrscan:\/\//);
   assert.match(settings, /router\.push\('\/image-scan' as never\)/);
   assert.match(config, /expo-image-picker/);
   assert.match(info, /NSPhotoLibraryUsageDescription/);

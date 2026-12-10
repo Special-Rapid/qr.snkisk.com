@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assertPairAttempt, isExpiredPairLookup } from '../src/lib/pair-status.ts';
+import { assertPairAttempt, isExpiredPairLookup, isUnavailableMobileIdentity } from '../src/lib/pair-status.ts';
 
 const failure = (code: string, status?: number) => Object.assign(new Error(code), { code, status });
 const expiry = 50_000;
@@ -40,4 +40,11 @@ test('a bound pairing requires its own echoed identifier before completion', () 
   assert.throws(() => assertPairAttempt('attempt-1', 'attempt-2'), { code: 'pair_attempt_changed', status: 409 });
   assert.throws(() => assertPairAttempt('attempt-1', undefined), { message: 'pair_attempt_unverified' });
   assert.doesNotThrow(() => assertPairAttempt(undefined, undefined));
+});
+
+test('only an authoritative missing identity allows starting registration again', () => {
+  assert.equal(isUnavailableMobileIdentity(failure('unauthorized', 401)), true);
+  assert.equal(isUnavailableMobileIdentity(failure('unauthorized', 503)), false);
+  assert.equal(isUnavailableMobileIdentity(failure('request_failed', 401)), false);
+  assert.equal(isUnavailableMobileIdentity(failure('network')), false);
 });
