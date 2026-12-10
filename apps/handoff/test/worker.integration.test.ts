@@ -1,23 +1,36 @@
-import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import worker from '../src/index';
+import { hashToken } from '../src/protocol';
 
 const connectorDisabled = env.CONNECTOR_RUNTIME_V2 === 'disabled';
+const creationPaused = env.PAIR_CREATION_PAUSED === 'true';
 
 const schema = `
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS pairings (id TEXT PRIMARY KEY, web_receiver_id TEXT NOT NULL, mobile_receiver_id TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_connectors (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, token_hash TEXT NOT NULL, extension_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_delivery_channels (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, connector_id TEXT, kind TEXT NOT NULL, endpoint TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, revoked_at INTEGER);
+  CREATE TABLE IF NOT EXISTS pair_admission_room_initializations (code TEXT PRIMARY KEY);
+  CREATE TABLE IF NOT EXISTS pair_invitation_policy (singleton INTEGER PRIMARY KEY, required INTEGER NOT NULL);
+  INSERT OR IGNORE INTO pair_invitation_policy VALUES (1, 0);
+  CREATE TABLE IF NOT EXISTS mobile_enrollment_retention (singleton INTEGER PRIMARY KEY, legacy_claims_closed INTEGER NOT NULL DEFAULT 0, legacy_drained_at INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE IF NOT EXISTS retired_pair_receipts (code TEXT PRIMARY KEY, web_id TEXT, mobile_id TEXT, web_hash TEXT, mobile_hash TEXT, expires_at INTEGER);
   CREATE TABLE IF NOT EXISTS connector_link_tokens (token_hash TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, pairing_id TEXT NOT NULL, extension_id TEXT NOT NULL, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, used_at INTEGER);
   CREATE UNIQUE INDEX IF NOT EXISTS active_push_endpoint ON receiver_delivery_channels(endpoint) WHERE revoked_at IS NULL;
   CREATE UNIQUE INDEX IF NOT EXISTS active_connector ON receiver_connectors(receiver_id, extension_id) WHERE revoked_at IS NULL;
 `;
 
+beforeAll(async () => {
+  const statements = socketLeaseMigration.split(";").map(statement => statement.trim()).filter(Boolean);
+  await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+});
+
 beforeEach(async () => {
   await env.DB.exec(schema);
-  await env.DB.exec('DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers;');
-  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown']) {
+  await env.DB.exec('DELETE FROM web_socket_leases; DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
+  for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown', `rate:web-socket:source:${await hashToken('unknown')}`]) {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
       await state.storage.delete('attempts');
@@ -27,10 +40,332 @@ beforeEach(async () => {
 });
 
 async function api(path: string, init: RequestInit = {}) {
-  return SELF.fetch(new Request(`https://qr.test${path}`, init));
+  const headers = new Headers(init.headers);
+  if (typeof init.body === "string" && !headers.has("content-type")) headers.set("content-type", "application/json");
+  return SELF.fetch(new Request(`https://qr.test${path}`, { ...init, headers }));
+}
+
+describe('pairing request format', () => {
+  it('applies browser origin and JSON requirements to both public pairing endpoints', async () => {
+    const routes = ['/api/v1/pairs', '/api/v1/pairs/AB2CDE3F/claim'];
+    for (const route of routes) {
+      const browser = await api(route, {
+        method: 'POST', body: '{}',
+        headers: { 'content-type': 'application/json', origin: 'https://other.test' },
+      });
+      expect(browser.status).toBe(403);
+
+      const invalidFormat = await api(route, {
+        method: 'POST', body: '{}', headers: { 'content-type': 'text/plain' },
+      });
+      expect(invalidFormat.status).toBe(415);
+    }
+    await runInDurableObject(env.PAIR_DO.getByName('rate:unknown'), async (_instance, state) => {
+      expect(await state.storage.list()).toEqual(new Map());
+    });
+  });
+
+  it.skipIf(creationPaused)('allows current same-origin browser creation and native JSON claim', async () => {
+    const created = await api('/api/v1/pairs', {
+      method: 'POST', body: '{}',
+      headers: { 'content-type': 'application/json; charset=utf-8', origin: 'https://qr.test', 'sec-fetch-site': 'same-origin' },
+    });
+    expect(created.status).toBe(200);
+    const { code } = await created.json<{ code: string }>();
+    const claim = await api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body: '{"label":"QR Scan"}' });
+    expect(claim.status).toBe(200);
+  });
+});
+
+it.skipIf(creationPaused)('closes legacy creation while already claimed legacy pairs can finish draining', async () => {
+  const create = async () => {
+    const result = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(result.status).toBe(200);
+    const { code } = await result.json<{ code: string }>();
+    return { code, cookie: result.headers.get('set-cookie')! };
+  };
+  const claimed = await create();
+  const unclaimed = await create();
+  const claim = await api(`/api/v1/pairs/${claimed.code}/claim`, { method: 'POST', body: '{}' });
+  const { token } = await claim.json<{ token: string }>();
+  expect(claim.status).toBe(200);
+
+  await env.DB.prepare('INSERT INTO mobile_enrollment_retention (singleton, legacy_claims_closed) VALUES (1, 1)').run();
+  expect((await api('/api/v1/pairs', { method: 'POST', body: '{}' })).status).toBe(503);
+  expect((await api(`/api/v1/pairs/${unclaimed.code}/claim`, { method: 'POST', body: '{}' })).status).toBe(410);
+  const confirm = (role: 'web' | 'mobile') => api(`/api/v1/pairs/${claimed.code}/confirm`, {
+    method: 'POST', headers: role === 'web' ? { cookie: claimed.cookie } : {}, body: JSON.stringify({ role, token }),
+  });
+  expect((await confirm('web')).status).toBe(200);
+  await expect((await confirm('mobile')).json()).resolves.toMatchObject({ status: 'paired' });
+
+  await env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_drained_at = ? WHERE singleton = 1').bind(Date.now()).run();
+  await expect((await confirm('mobile')).json()).resolves.toMatchObject({ status: 'paired' });
+});
+
+describe('pair creation maintenance', () => {
+  it.skipIf(creationPaused)('only observes legacy room storage in pause mode', async () => {
+    const room = env.PAIR_DO.getByName('pair:AHJK2345');
+    const response = await room.fetch('https://pair.internal/legacy-pair-storage');
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: 'try_again' });
+  });
+
+  it.skipIf(!creationPaused)('keeps existing claim, confirmation and notification when new pairing is paused', async () => {
+    const code = 'AHJK2345';
+    const path = `/api/v1/pairs/${code}`;
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    const paused = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    expect(paused.status).toBe(503);
+    await expect(paused.json()).resolves.toEqual({ error: 'try_again' });
+    await runInDurableObject(env.PAIR_DO.getByName('rate:unknown'), async (_instance, state) => {
+      expect(await state.storage.list()).toEqual(new Map());
+    });
+    expect((await room.fetch('https://pair.internal/create', {
+      method: 'POST', body: JSON.stringify({ code }),
+    })).status).toBe(503);
+    const storageState = async () => (await room.fetch('https://pair.internal/legacy-pair-storage')).json();
+    await expect(storageState()).resolves.toEqual({ state: 'empty' });
+    expect((await api(`${path}/legacy-pair-storage`)).status).toBe(404);
+
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    await expect(storageState()).resolves.toEqual({ state: 'unknown' });
+    const webToken = 'fixture-web-token-for-prior-room';
+    const cookie = `qr_pair_${code}=${webToken}`;
+    const webId = 'old-web-receiver';
+    const tokenHash = await hashToken(webToken);
+    const priorSession = {
+      code, phrase: 'あお・あさ', expiresAt: Date.now() + 300_000, status: 'pending',
+      web: { id: webId, tokenHash, label: 'Existing browser', confirmed: false },
+    };
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.put('pair-session', { ...priorSession, status: 'expired', expiresAt: Date.now() - 10_000 });
+    });
+    await expect(storageState()).resolves.toEqual({ state: 'retained' });
+    await runInDurableObject(room, async (_instance, state) => {
+      await state.storage.put('pair-session', priorSession);
+    });
+    await expect((await api(`${path}/status`, { headers: { cookie } })).json()).resolves.toMatchObject({
+      status: 'pending', attemptId: webId,
+    });
+    const claim = await api(`${path}/claim`, { method: 'POST', body: '{}' });
+    expect(claim.status).toBe(200);
+    const mobile = await claim.json<{ token: string }>();
+    const web = await api(`${path}/confirm`, {
+      method: 'POST', headers: { cookie }, body: JSON.stringify({ role: 'web' }),
+    });
+    expect(web.status).toBe(200);
+    const confirmation = await api(`${path}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }),
+    });
+    await expect(confirmation.json()).resolves.toMatchObject({ status: 'paired', attemptId: webId });
+    const notification = await api('/api/v1/handoffs', {
+      method: 'POST', headers: { authorization: `Bearer ${mobile.token}` },
+      body: JSON.stringify({ data: 'https://example.com/paused-creation-fixture' }),
+    });
+    expect(notification.status).toBe(202);
+  });
+});
+
+async function prepareOldRoom(code: string, status: 'pending' | 'expired') {
+  const room = env.PAIR_DO.getByName(`pair:${code}`);
+  const created = await room.fetch('https://pair.internal/create', {
+    method: 'POST', body: JSON.stringify({ code }),
+  });
+  expect(created.status).toBe(200);
+  const { token, attemptId } = await created.json<{ token: string; attemptId: string }>();
+  await runInDurableObject(room, async (_, state) => {
+    const session = await state.storage.get<Record<string, unknown>>('pair-session');
+    await state.storage.put('pair-session', { ...session, status, expiresAt: Date.now() - 25 * 60 * 60 * 1000 });
+    await state.storage.deleteAlarm();
+  });
+  const statusRequest = (attempt?: string, credential = token) => {
+    const headers = new Headers({ authorization: `Bearer ${credential}`, 'x-qr-role': 'web' });
+    if (attempt) headers.set('x-qr-pair-attempt', attempt);
+    return new Request('https://pair.internal/status', { headers });
+  };
+  return { room, attemptId, statusRequest };
 }
 
 describe('handoff Worker integration', () => {
+  it.each([
+    ['RARMTEST', 'pending'],
+    ['RARMEXPD', 'expired'],
+  ] as const)('rearms an old room %s without changing its expired status response', async (code, status) => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom(code, status);
+    await runInDurableObject(room, async (instance, state) => {
+      expect((await instance.fetch(statusRequest(attemptId, 'invalid'))).status).toBe(401);
+      expect((await instance.fetch(statusRequest(crypto.randomUUID()))).status).toBe(409);
+      expect(await state.storage.getAlarm()).toBeNull();
+
+      const result = await instance.fetch(statusRequest(status === 'pending' ? undefined : attemptId));
+      expect(result.status).toBe(200);
+      await expect(result.json()).resolves.toMatchObject({ status: 'expired', attemptId });
+      const scheduled = await state.storage.getAlarm();
+      expect(scheduled).not.toBeNull();
+      expect(await state.storage.get('pair-session')).toMatchObject({ status });
+      const repeated = await instance.fetch(statusRequest(attemptId));
+      expect(repeated.status).toBe(200);
+      expect(await state.storage.getAlarm()).toBe(scheduled);
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get('pair-session')).toBeUndefined();
+    });
+  });
+
+  it('lets a running alarm reclaim the room without a duplicate reservation', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMFENC', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const enterFence = state.blockConcurrencyWhile.bind(state);
+      const overlap = vi.spyOn(state, 'blockConcurrencyWhile').mockImplementationOnce(async <T>(callback: () => Promise<T>) => {
+        const result = await instance.fetch(statusRequest(attemptId));
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired' });
+        expect(await state.storage.getAlarm()).toBeNull();
+        return enterFence(callback);
+      });
+      const clear = vi.spyOn(state.storage, 'deleteAll');
+      try {
+        await instance.alarm();
+        expect(overlap).toHaveBeenCalledOnce();
+        expect(clear).toHaveBeenCalledOnce();
+        expect(await state.storage.list()).toHaveProperty('size', 0);
+      } finally {
+        overlap.mockRestore();
+        clear.mockRestore();
+      }
+    });
+  });
+
+  it('preserves the replacement and its deadline when status repair races creation', async () => {
+    const code = 'RARMNEXT';
+    const { room, attemptId, statusRequest } = await prepareOldRoom(code, 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const transact = state.storage.transaction.bind(state.storage);
+      let newDeadline: number | null = null;
+      const overlap = vi.spyOn(state.storage, 'transaction').mockImplementationOnce(async <T>(callback: (txn: DurableObjectTransaction) => Promise<T>) => {
+        const replacement = await instance.fetch(new Request('https://pair.internal/create', {
+          method: 'POST', body: JSON.stringify({ code, label: 'Replacement' }),
+        }));
+        expect(replacement.status).toBe(200);
+        newDeadline = await state.storage.getAlarm();
+        return transact(callback);
+      });
+      try {
+        const result = await instance.fetch(statusRequest(attemptId));
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired', attemptId });
+        expect(newDeadline).not.toBeNull();
+        expect(await state.storage.getAlarm()).toBe(newDeadline);
+        expect(await state.storage.get('pair-session')).toMatchObject({ status: 'pending', web: { label: 'Replacement' } });
+      } finally {
+        overlap.mockRestore();
+      }
+    });
+  });
+
+  it('keeps status and leaves the old state intact when scheduling fails', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMFLXX', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const failure = vi.spyOn(state.storage, 'transaction').mockRejectedValueOnce(new Error('fixture storage failure'));
+      try {
+        const result = await instance.fetch(statusRequest(attemptId));
+        expect(result.status).toBe(200);
+        await expect(result.json()).resolves.toMatchObject({ status: 'expired' });
+        expect(await state.storage.getAlarm()).toBeNull();
+        expect(await state.storage.get('pair-session')).toBeDefined();
+      } finally {
+        failure.mockRestore();
+      }
+    });
+  });
+
+  it('preserves an existing alarm and leaves ambiguous historic state alone', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMSAFE', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const deadline = Date.now() + 60_000;
+      await state.storage.setAlarm(deadline);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBe(deadline);
+
+      await state.storage.deleteAlarm();
+      const initial = await state.storage.get<{ web: { confirmed: boolean } }>('pair-session');
+      expect(initial).toBeDefined();
+      const confirmed = { ...initial, web: { ...initial!.web, confirmed: true } };
+      await state.storage.put('pair-session', confirmed);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('pair-session')).toEqual(confirmed);
+
+      // The revocation path retains its retry response while the write is pending.
+      for (const [transition, expectedStatus] of [
+        [{ revokeRequestedAt: Date.now() }, 503],
+        [{ revokeRequestedBy: attemptId }, 200],
+        [{ revokeRetryDelayMs: 1000 }, 200],
+        [{ revokePersisted: false }, 200],
+      ] as const) {
+        const inTransition = { ...initial, ...transition };
+        await state.storage.put('pair-session', inTransition);
+        const status = await instance.fetch(statusRequest(attemptId));
+        expect(status.status).toBe(expectedStatus);
+        if (expectedStatus === 503) {
+          await expect(status.json()).resolves.toEqual({ error: 'pairing_retry_pending' });
+        }
+        expect(await state.storage.getAlarm()).toBeNull();
+        expect(await state.storage.get('pair-session')).toEqual(inTransition);
+      }
+
+      await state.storage.put('pair-session', initial);
+      await state.storage.put('handoff-events', []);
+      expect((await instance.fetch(statusRequest(attemptId))).status).toBe(200);
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.get('handoff-events')).toEqual([]);
+    });
+  });
+
+  it('restores the original retention deadline within the grace period', async () => {
+    const { room, attemptId, statusRequest } = await prepareOldRoom('RARMGRCX', 'expired');
+    await runInDurableObject(room, async (instance, state) => {
+      const expiresAt = Date.now() - 60_000;
+      const session = await state.storage.get<Record<string, unknown>>('pair-session');
+      await state.storage.put('pair-session', { ...session, expiresAt });
+      const response = await instance.fetch(statusRequest(attemptId));
+      await expect(response.json()).resolves.toMatchObject({ status: 'expired', expiresAt });
+      expect(await state.storage.getAlarm()).toBe(expiresAt + 24 * 60 * 60 * 1000);
+      expect(await state.storage.get('pair-session')).toBeDefined();
+    });
+  });
+
+  it('keeps ordinary retention for a browser-confirmed session without a phone', async () => {
+    const code = 'RARMWEBX';
+    const room = env.PAIR_DO.getByName(`pair:${code}`);
+    const created = await room.fetch('https://pair.internal/create', {
+      method: 'POST', body: JSON.stringify({ code }),
+    });
+    const { token, attemptId } = await created.json<{ token: string; attemptId: string }>();
+    const confirmed = await room.fetch('https://pair.internal/confirm', {
+      method: 'POST', body: JSON.stringify({ role: 'web', token, attemptId }),
+    });
+    expect(confirmed.status).toBe(200);
+    await runInDurableObject(room, async (instance, state) => {
+      const key = 'pair-session';
+      const session = await state.storage.get<Record<string, unknown>>(key);
+      expect(session).toMatchObject({ status: 'pending', web: { confirmed: true } });
+      expect(session?.mobile).toBeUndefined();
+      const expiresAt = Date.now() - 60_000;
+      await state.storage.put(key, { ...session, expiresAt });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get(key)).toMatchObject({ status: 'expired', web: { confirmed: true } });
+      expect(await state.storage.getAlarm()).toBe(expiresAt + 24 * 60 * 60 * 1000);
+      const expired = await state.storage.get<Record<string, unknown>>(key);
+      await state.storage.put(key, { ...expired, expiresAt: Date.now() - 25 * 60 * 60 * 1000 });
+      await state.storage.deleteAlarm();
+      await instance.alarm();
+      expect(await state.storage.get(key)).toBeUndefined();
+    });
+  });
+
   it('keeps expired status briefly and clears an abandoned session after its retention window', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
     expect(created.status).toBe(200);
@@ -468,6 +803,43 @@ describe('handoff Worker integration', () => {
     await expect(resumed.json()).resolves.toMatchObject({ status: 'paired' });
   });
 
+  it('keeps receiver records unchanged when a previously registered phone is retired during confirmation', async () => {
+    const create = () => api('/api/v1/pairs', { method: 'POST', body: '{}' });
+    const claim = (code: string, body: string) => api(`/api/v1/pairs/${code}/claim`, { method: 'POST', body });
+    const confirmWeb = (code: string, cookie: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', headers: { cookie }, body: '{}'
+    });
+    const confirmMobile = (code: string, token: string) => api(`/api/v1/pairs/${code}/confirm`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token })
+    });
+
+    const first = await create();
+    const existing = await first.json<{ code: string }>();
+    const claimed = await claim(existing.code, '{}');
+    const phone = await claimed.json<{ token: string; receiverId: string }>();
+    await confirmWeb(existing.code, first.headers.get('set-cookie')!);
+    await expect((await confirmMobile(existing.code, phone.token)).json()).resolves.toMatchObject({ status: 'paired' });
+
+    const next = await create();
+    const pending = await next.json<{ code: string; receiverId: string }>();
+    expect((await claim(pending.code, JSON.stringify({
+      mobileReceiverId: phone.receiverId, mobileToken: phone.token
+    }))).status).toBe(200);
+    expect((await confirmWeb(pending.code, next.headers.get('set-cookie')!)).status).toBe(200);
+
+    const retiredAt = Date.now();
+    await env.DB.prepare('UPDATE receivers SET revoked_at = ? WHERE id = ?').bind(retiredAt, phone.receiverId).run();
+    const rejected = await confirmMobile(pending.code, phone.token);
+    expect(rejected.status).toBe(409);
+    await expect(rejected.json()).resolves.toEqual({ error: 'pair_limit_or_unavailable' });
+    expect(await env.DB.prepare('SELECT id FROM receivers WHERE id = ?').bind(pending.receiverId).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT id FROM pairings WHERE id = ?').bind(pending.code).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT mobile_receiver_id FROM pairings WHERE id = ?').bind(existing.code)
+      .first('mobile_receiver_id')).toBe(phone.receiverId);
+    expect(await env.DB.prepare('SELECT revoked_at FROM receivers WHERE id = ?').bind(phone.receiverId)
+      .first('revoked_at')).toBe(retiredAt);
+  });
+
   it('reconciles a pending confirmation after D1 committed and the local deadline expired', async () => {
     const created = await api('/api/v1/pairs', { method: 'POST', body: '{}' });
     expect(created.status).toBe(200);
@@ -551,6 +923,36 @@ describe('handoff Worker integration', () => {
     expect(socketResponse.webSocket).not.toBeNull();
     socketResponse.webSocket!.accept();
 
+    const otherTabs = await Promise.all(Array.from({ length: 3 }, () =>
+      api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } }),
+    ));
+    for (const tab of otherTabs) {
+      expect(tab.status).toBe(101);
+      tab.webSocket!.accept();
+    }
+    const waitForSlot = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(waitForSlot.status).toBe(429);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total')).toBe(4);
+    for (const tab of otherTabs) tab.webSocket!.close(1000);
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
+    const mainLease = await env.DB.prepare('SELECT id FROM web_socket_leases WHERE code = ?').bind(web.code).first('id');
+    const replacement = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    expect(replacement.status).toBe(101);
+    replacement.webSocket!.accept();
+    const retired = new Promise<CloseEvent>(resolve => replacement.webSocket!.addEventListener('close', resolve, { once: true }));
+    const now = Date.now();
+    await env.DB.prepare('UPDATE web_socket_leases SET retire_at = ? WHERE code = ? AND id <> ?')
+      .bind(now - 1, web.code, mainLease).run();
+    await worker.scheduled(createScheduledController({ cron: '* * * * *', scheduledTime: now }), env);
+    await expect(retired).resolves.toMatchObject({ code: 1001 });
+    await expect.poll(async () => {
+      await worker.scheduled(createScheduledController({ cron: '* * * * *' }), env);
+      return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
+    }).toBe(1);
+
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ receiverId: mobile.receiverId, data: 'example.com/from-phone' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
     const handoff = await sent.json<{ handoffs: Array<{ code: string; eventId: string }> }>();
@@ -628,7 +1030,7 @@ describe('handoff Worker integration', () => {
     await api(`/api/v1/pairs/${secondWeb.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const devices = await api('/api/v1/mobile/devices', { headers: { authorization: `Bearer ${mobile.token}` } });
-    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 2, devices: [{ id: secondWeb.code, label: 'Windows のブラウザ' }, { id: firstWeb.code, label: 'Mac のブラウザ' }] });
+    await expect(devices.json()).resolves.toMatchObject({ deviceCount: 2, devices: [{ id: secondWeb.code, attemptId: secondWeb.receiverId, label: 'Windows のブラウザ' }, { id: firstWeb.code, attemptId: firstWeb.receiverId, label: 'Mac のブラウザ' }] });
 
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'https://example.com/to-both' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
@@ -678,8 +1080,13 @@ describe('handoff Worker integration', () => {
     const complete = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(complete.json()).resolves.toMatchObject({ total: 2, acknowledged: 2, pending: 0 });
 
-    const revoked = await api(`/api/v1/pairs/${firstWeb.code}/revoke`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
-    expect(revoked.status).toBe(200);
+    const revoke = (attemptId: string) => api(`/api/v1/pairs/${firstWeb.code}/revoke`, {
+      method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token, attemptId }),
+    });
+    const stale = await revoke(secondWeb.receiverId);
+    expect(stale.status).toBe(409);
+    await expect(stale.json()).resolves.toEqual({ error: 'pair_attempt_changed' });
+    expect((await revoke(firstWeb.receiverId)).status).toBe(200);
     const remaining = await api('/api/v1/mobile/devices', { headers: { authorization: `Bearer ${mobile.token}` } });
     await expect(remaining.json()).resolves.toMatchObject({ deviceCount: 1, devices: [{ id: secondWeb.code, label: 'Windows のブラウザ' }] });
 

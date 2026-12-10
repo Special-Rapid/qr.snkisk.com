@@ -8,6 +8,14 @@ private let controlScanRequestMaximumAge: TimeInterval = 60
 
 public class QrScanOcrModule: Module {
   private let sharedImages = SharedImageStorage.appGroupStorage()
+  private let sharedImageCleanupQueue = DispatchQueue(label: "com.snkisk.qrscan.shared-image-cleanup", qos: .utility)
+
+  private func pruneExpiredSharedImages() {
+    guard let sharedImages else { return }
+    sharedImageCleanupQueue.async {
+      sharedImages.pruneExpired()
+    }
+  }
 
   @objc private func handleControlScanRequest(_ notification: Notification) {
     sendEvent("onControlScanRequested")
@@ -17,6 +25,9 @@ public class QrScanOcrModule: Module {
     Name("QrScanOcr")
 
     Events("onControlScanRequested")
+
+    OnCreate { pruneExpiredSharedImages() }
+    OnAppBecomesActive { pruneExpiredSharedImages() }
 
     OnStartObserving("onControlScanRequested") {
       NotificationCenter.default.addObserver(
