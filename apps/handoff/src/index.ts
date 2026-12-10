@@ -117,8 +117,10 @@ const RATE_WINDOW_MS = 60_000;
 const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
+const maxHistoricalRoomReferences = 8192;
 const historicalSessionFields = new Set(["code", "phrase", "expiresAt", "status", "web"]);
 const historicalWebFields = new Set(["id", "tokenHash", "label", "confirmed"]);
+const historicalEventFields = new Set(["id", "data", "createdAt", "expiresAt", "acknowledgedAt"]);
 const knownLinkedSessionFields = new Set([
   ...historicalSessionFields, "mobile", "persistingPair", "pairRetryCount", "pairRetryAt", "revokeRequestedAt",
   "revokeRequestedBy", "revokeRetryDelayMs", "revokePersisted", "connectorHeartbeatWrites",
@@ -261,9 +263,13 @@ export class PairingRoom extends DurableObject<Env> {
         await transaction.put(this.sessionKey, session);
       }
       const reclaimable = this.isReclaimableSession(session, now);
-      const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
-      const events = current.filter((event) => event.expiresAt > now);
-      if (events.length !== current.length) await transaction.put(this.eventsKey, events);
+      const current = await transaction.get<HandoffEvent[]>(this.eventsKey);
+      const eventState = this.historicalEventState(current, now);
+      const events = eventState === "live_events" && current ? current.filter(event => event.expiresAt > now) : [];
+      if (eventState === "expired_events") await transaction.delete(this.eventsKey);
+      else if (eventState === "live_events" && current && events.length !== current.length) {
+        await transaction.put(this.eventsKey, events);
+      }
       if (!session?.persistingPair && session?.revokeRequestedAt === undefined) {
         const next = this.nextAlarm(reclaimable ? null : session, events);
         if (next !== null) await transaction.setAlarm(next);
@@ -324,6 +330,7 @@ export class PairingRoom extends DurableObject<Env> {
 
   async inspectHistoricalRetention(mode: HistoricalPairMode): Promise<HistoricalPairDisposition> {
     if (mode === "diagnose") return this.diagnoseHistoricalRetention();
+    if (mode === "cleanup-events") return this.cleanupHistoricalEvents();
     const records = await this.ctx.storage.list({ limit: 2 });
     if (records.size === 0) return "empty";
     if (records.size === 1 && Array.isArray(records.get(this.attemptsKey))) return "rate";
@@ -377,6 +384,7 @@ export class PairingRoom extends DurableObject<Env> {
           AND EXISTS (SELECT 1 FROM mobile_enrollment_retention
             WHERE singleton = 1 AND legacy_claims_closed = 1 AND legacy_drained_at > 0)
             AS ready,
+        EXISTS (SELECT 1 FROM pairings WHERE id = ?1 AND revoked_at IS NULL) AS active,
         (SELECT CASE
           WHEN p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL THEN 'linked'
           WHEN p.revoked_at IS NOT NULL AND w.revoked_at IS NOT NULL THEN 'retired'
@@ -385,7 +393,7 @@ export class PairingRoom extends DurableObject<Env> {
           JOIN receivers m ON m.id = p.mobile_receiver_id AND m.kind = 'mobile' AND m.token_hash = ?5
           WHERE p.id = ?1 AND p.web_receiver_id = ?2 AND p.mobile_receiver_id = ?3) AS settled
     `).bind(session.code, session.web.id, mobileId, webHash, mobileHash)
-      .first<{ retained: number; ready: number; settled: "linked" | "retired" | null }>();
+      .first<{ retained: number; ready: number; active: number; settled: "linked" | "retired" | null }>();
   }
 
   private async diagnoseHistoricalRetention(): Promise<HistoricalPairDisposition> {
@@ -399,6 +407,15 @@ export class PairingRoom extends DurableObject<Env> {
     const attempts = records.get(this.attemptsKey);
     if (records.size === 1 && Array.isArray(attempts) && attempts.every(Number.isSafeInteger)) return "rate";
     if ([...records.keys()].some(key => key !== this.sessionKey && key !== this.eventsKey)) return "unrecognized_storage";
+    if (records.size === 1 && records.has(this.eventsKey)) {
+      const events = this.historicalEventState(records.get(this.eventsKey));
+      if (events === "unrecognized_storage") return events;
+      const references = await this.readHistoricalEventReferences();
+      if (!references) return "unavailable";
+      if (references.active) return "active_inconsistent";
+      if (references.retained) return "referenced_events";
+      return this.historicalRoomIsIdle() && alarm === null ? events : "busy";
+    }
     const session = records.get(this.sessionKey) as PairSession | undefined;
     if (session === undefined) return "unrecognized_storage";
     if (!session || typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
@@ -418,12 +435,78 @@ export class PairingRoom extends DurableObject<Env> {
     }
     if (!this.historicalRoomIsIdle()) return "busy";
     if (session.status === "pending" && session.expiresAt > Date.now()) return "pending";
+    if (state.active) return "active_inconsistent";
     if (state.retained || session.mobile || session.status === "paired" || session.status === "revoked") return "uncertain";
-    if (records.size !== 1) return "unrecognized_storage";
+    if (records.size !== 1) return "session_with_events";
     if (!this.hasKnownHistoricalShape(session) || this.historicalRetentionDeadline(session, Date.now()) === null) {
       return "unrecognized_session";
     }
     return alarm === null ? "eligible" : "scheduled";
+  }
+
+  private historicalEventState(
+    value: unknown,
+    now = Date.now(),
+  ): "expired_events" | "live_events" | "unrecognized_storage" {
+    if (!Array.isArray(value) || !value.every((event: HandoffEvent | null) => event && typeof event === "object"
+      && typeof event.id === "string" && typeof event.data === "string"
+      && Number.isSafeInteger(event.createdAt) && event.createdAt > 0
+      && Number.isSafeInteger(event.expiresAt) && event.expiresAt > event.createdAt
+      && Object.keys(event).every(key => historicalEventFields.has(key))
+      && (event.acknowledgedAt === undefined || Number.isSafeInteger(event.acknowledgedAt)))) {
+      return "unrecognized_storage";
+    }
+    return value.every((event: HandoffEvent) => event.expiresAt <= now) ? "expired_events" : "live_events";
+  }
+
+  private async readHistoricalEventReferences() {
+    const [gate, rooms] = await this.env.DB.batch<{ ready?: number; code?: string; active?: number }>([
+      this.env.DB.prepare(`
+        SELECT EXISTS (SELECT 1 FROM pair_admission_state WHERE singleton = 1 AND enabled = 0)
+          AND EXISTS (SELECT 1 FROM pair_invitation_policy WHERE singleton = 1 AND required = 1)
+          AND EXISTS (SELECT 1 FROM mobile_enrollment_retention WHERE singleton = 1 AND legacy_claims_closed = 1)
+          AND NOT EXISTS (SELECT 1 FROM pair_admission_slots WHERE receiver_id IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM pair_admission_room_initializations) AS ready
+      `),
+      this.env.DB.prepare(`
+        SELECT id AS code, revoked_at IS NULL AS active FROM pairings
+        UNION SELECT code, 0 FROM pair_admission_slots WHERE code IS NOT NULL
+        UNION SELECT code, 0 FROM pair_admission_room_initializations
+        UNION SELECT code, 0 FROM retired_pair_receipts
+        UNION SELECT code, 0 FROM web_socket_leases
+        LIMIT ?1
+      `).bind(maxHistoricalRoomReferences + 1),
+    ]);
+    if (rooms.results.length > maxHistoricalRoomReferences || gate.results.length !== 1
+      || rooms.results.some(row => typeof row.code !== "string" || normalizePairCode(row.code) !== row.code)) return null;
+    const related = rooms.results.filter(row => this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${row.code}`)));
+    return { ready: gate.results[0].ready === 1, retained: related.length > 0, active: related.some(row => row.active === 1) };
+  }
+
+  private async cleanupHistoricalEvents(): Promise<HistoricalPairDisposition> {
+    if (this.env.PAIR_ADMISSION_PROTOTYPE !== "true") return "unavailable";
+    const oldRecords = await this.ctx.storage.list({ limit: 2 });
+    if (oldRecords.size === 0) return "empty";
+    if (oldRecords.size !== 1 || !oldRecords.has(this.eventsKey)) return "protected";
+    const initial = this.historicalEventState(oldRecords.get(this.eventsKey));
+    if (initial !== "expired_events") return initial;
+    const references = await this.readHistoricalEventReferences();
+    if (!references?.ready) return "unavailable";
+    if (references.retained) return "protected";
+
+    // An event-only room is unavailable to reserved admission until this
+    // transaction removes its only key. Recheck the live room before writing.
+    return this.ctx.storage.transaction(async transaction => {
+      if (!this.historicalRoomIsIdle() || await transaction.getAlarm() !== null) return "busy";
+      const records = await transaction.list({ limit: 2 });
+      if (records.size === 0) return "empty";
+      if (records.size !== 1 || !records.has(this.eventsKey)) return "protected";
+      const current = this.historicalEventState(records.get(this.eventsKey));
+      if (current !== "expired_events") return current;
+      if (!this.historicalRoomIsIdle()) return "busy";
+      await transaction.delete(this.eventsKey);
+      return "cleared";
+    });
   }
 
   private historicalRoomIsIdle(): boolean {
