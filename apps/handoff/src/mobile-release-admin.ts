@@ -15,7 +15,7 @@ export type MobileReleaseAdminEnv = {
 
 const keySets = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
-function originOf(value: string | undefined): string | undefined {
+export function originOf(value: string | undefined): string | undefined {
   if (!value) return;
   try {
     const url = new URL(value);
@@ -26,7 +26,7 @@ function originOf(value: string | undefined): string | undefined {
   }
 }
 
-async function verifiedOperator(request: Request, env: MobileReleaseAdminEnv): Promise<string | null> {
+export async function verifiedOperator(request: Request, env: MobileReleaseAdminEnv): Promise<string | null> {
   const token = request.headers.get("cf-access-jwt-assertion");
   const issuer = originOf(env.MOBILE_RELEASE_ACCESS_ISSUER);
   const audience = env.MOBILE_RELEASE_ACCESS_AUDIENCE?.trim();

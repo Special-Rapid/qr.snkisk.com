@@ -2,8 +2,12 @@ import { env } from "cloudflare:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { expect, it, vi } from "vitest";
 import migration from "../migrations/0009_mobile_release_policy.sql?raw";
+import receiversMigration from "../migrations/0001_receivers_and_pairs.sql?raw";
+import admissionMigration from "../migrations/0003_pair_admission_slots.sql?raw";
+import invitationsMigration from "../migrations/0010_pair_invitations.sql?raw";
 import worker from "../src/index";
 import { MOBILE_RELEASE_ADMIN_PATH } from "../src/mobile-release-admin";
+import { PAIR_INVITATION_ADMIN_PATH } from "../src/pair-invitation-admin";
 
 it("allows the configured operator to read and publish a confirmed policy revision", async () => {
   const origin = "https://release-admin.example";
@@ -108,6 +112,40 @@ it("allows the configured operator to read and publish a confirmed policy revisi
     expect((await submitForm(confirmed, origin, true)).status).toBe(303);
     expect((await submitForm({ ...confirmed, operationId: crypto.randomUUID() })).status).toBe(409);
     expect(await env.DB.prepare("SELECT MAX(revision) AS revision FROM mobile_release_policy_revisions").first()).toEqual({ revision: 2 });
+
+    for (const sql of [receiversMigration, admissionMigration, invitationsMigration]) {
+      const statements = sql.replace(/^--.*$/gm, "").split(/;\s*\n(?=(?:ALTER|CREATE|INSERT|UPDATE|WITH|$))/)
+        .map(statement => statement.trim()).filter(Boolean);
+      await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
+    }
+    const invitations = new URL(PAIR_INVITATION_ADMIN_PATH, origin);
+    expect((await worker.fetch(new Request(invitations), configured)).status).toBe(403);
+    const invitationForm = await worker.fetch(new Request(invitations, { headers: access }), configured);
+    expect(invitationForm.status).toBe(200);
+    expect(invitationForm.headers.get("cache-control")).toBe("no-store");
+    const inviteOperation = (await invitationForm.text()).match(/name="operationId" value="([0-9a-f-]+)"/)?.[1];
+    expect(inviteOperation).toBeTruthy();
+    const submitInvitation = (fields: Record<string, string>, requestOrigin = origin) => worker.fetch(new Request(invitations, {
+      method: "POST", headers: { ...access, origin: requestOrigin }, body: new URLSearchParams(fields),
+    }), configured);
+    expect((await submitInvitation({ operationId: inviteOperation! }, "https://other.example")).status).toBe(403);
+    const issued = await submitInvitation({ operationId: inviteOperation! });
+    expect(issued.status).toBe(201);
+    const invitation = (await issued.text()).match(/<code>([A-Za-z0-9_-]{43})<\/code>/)?.[1];
+    expect(invitation).toBeTruthy();
+    const retried = await submitInvitation({ operationId: inviteOperation! });
+    expect(retried.status).toBe(409);
+    const retryMarkup = await retried.text();
+    expect(retryMarkup).toContain(`name="operationId" value="${inviteOperation}"`);
+    expect(retryMarkup).toContain(`href="${PAIR_INVITATION_ADMIN_PATH}"`);
+    const revoked = await submitInvitation({ invitation: invitation! });
+    expect(revoked.status).toBe(200);
+    expect(await revoked.text()).not.toContain(invitation);
+    expect(await env.DB.prepare("SELECT COUNT(*) FROM pair_invitation_slots WHERE digest IS NOT NULL").first("COUNT(*)")).toBe(0);
+    await env.DB.prepare("UPDATE pair_invitation_slots SET expires_at = 1 WHERE operation_id = ?1").bind(inviteOperation).run();
+    const issuedAfterExpiry = await submitInvitation({ operationId: inviteOperation! });
+    expect(issuedAfterExpiry.status).toBe(201);
+    expect(await issuedAfterExpiry.text()).not.toContain(invitation);
   } finally {
     vi.unstubAllGlobals();
   }
