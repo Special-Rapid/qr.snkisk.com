@@ -68,7 +68,9 @@ it("allows the configured operator to read and publish a confirmed policy revisi
     expect(await diagnosis.json()).toEqual({ mode: "diagnose", counts: {
       empty: 1, rate: 0, linked: 0, retired: 0, pending: 0, uncertain: 0, busy: 0, eligible: 0, scheduled: 0,
       active_inconsistent: 0, expired_events: 0, live_events: 0, referenced_events: 0, session_with_events: 0,
-      expired_unlinked_session: 0, session_with_expired_events: 0, expired_claimed: 0, expired_abandoned_claim: 0,
+      expired_unlinked_session: 0, session_with_expired_events: 0, expired_abandoned_claim: 0,
+      expired_claim_registered: 0, expired_claim_alarm: 0, expired_claim_grace: 0,
+      expired_claim_confirmed: 0, expired_claim_events: 0, expired_claim_unknown_shape: 0,
       interrupted_confirmation: 0, interrupted_revocation: 0, terminal_without_reference: 0,
       unrecognized_storage: 0, unrecognized_session: 0, mismatched_room: 0, unavailable: 0,
     } });

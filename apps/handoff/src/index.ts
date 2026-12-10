@@ -446,8 +446,15 @@ export class PairingRoom extends DurableObject<Env> {
     if (!state.retained && session.status === "revoked" && session.revokePersisted === true) return "terminal_without_reference";
     if (!state.retained && session.mobile && (session.status === "pending" || session.status === "expired")
       && Number.isSafeInteger(session.expiresAt) && session.expiresAt <= Date.now()) {
-      return !state.mobile_registered && alarm === null && this.expiredHistoricalClaim(records, Date.now())
-        ? "expired_abandoned_claim" : "expired_claimed";
+      const now = Date.now();
+      if (state.mobile_registered) return "expired_claim_registered";
+      if (alarm !== null) return "expired_claim_alarm";
+      if (session.expiresAt + EXPIRED_PAIR_RETENTION_MS > now) return "expired_claim_grace";
+      if (session.web.confirmed === true || session.mobile.confirmed === true) return "expired_claim_confirmed";
+      const events = records.get(this.eventsKey);
+      if (Array.isArray(events) && events.length > 0
+        && this.historicalEventState(events, now) !== "unrecognized_storage") return "expired_claim_events";
+      return this.expiredHistoricalClaim(records, now) ? "expired_abandoned_claim" : "expired_claim_unknown_shape";
     }
     if (state.retained || session.mobile || session.status === "paired" || session.status === "revoked") return "uncertain";
     if (records.size !== 1) {
