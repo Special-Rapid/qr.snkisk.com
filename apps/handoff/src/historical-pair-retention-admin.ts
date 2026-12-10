@@ -5,7 +5,9 @@ const historicalPairDisposition = ["empty", "rate", "protected", "unknown", "eli
 const historicalPairDiagnosis = [
   "empty", "rate", "linked", "retired", "pending", "uncertain", "busy", "eligible", "scheduled",
   "active_inconsistent", "expired_events", "live_events", "referenced_events", "session_with_events",
-  "expired_unlinked_session", "session_with_expired_events", "expired_claimed", "expired_abandoned_claim",
+  "expired_unlinked_session", "session_with_expired_events", "expired_abandoned_claim",
+  "expired_claim_registered", "expired_claim_alarm", "expired_claim_grace",
+  "expired_claim_confirmed", "expired_claim_events", "expired_claim_unknown_shape",
   "interrupted_confirmation", "interrupted_revocation", "terminal_without_reference",
   "unrecognized_storage", "unrecognized_session", "mismatched_room", "unavailable",
 ] as const;

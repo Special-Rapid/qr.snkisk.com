@@ -405,7 +405,16 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await env.DB.prepare(
       "INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES (?,'mobile',?,'Fixture',?)",
     ).bind(phone.id, tokenHash, pastGrace).run();
-    await expect(registered.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claimed');
+    const beforeClaimGrace = await seed('FG3HJK4L', [], {
+      expiresAt: now - 60_000, mobile: { ...phone, id: 'fresh-expired-phone' },
+    });
+    const unknown = await seed('MN5PQR6T', [], { mobile: { ...phone, id: 'unknown-phone', legacy: true } });
+    await expect(registered.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_registered');
+    await expect(pendingAlarm.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_alarm');
+    await expect(beforeClaimGrace.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_grace');
+    await expect(confirmedPhone.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_confirmed');
+    await expect(nonempty.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_events');
+    await expect(unknown.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claim_unknown_shape');
     for (const protectedRoom of [registered, confirmedPhone, retry, nonempty]) {
       await expect(protectedRoom.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('protected');
       await runInDurableObject(protectedRoom, async (_, state) => {
