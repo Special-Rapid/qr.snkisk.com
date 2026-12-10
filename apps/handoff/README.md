@@ -65,6 +65,8 @@ Expired mobile enrollment cleanup is a separate rollout. Users with active or pe
 
 Inventory old rooms through the Cloudflare namespace API and inspect bounded batches through the Access-protected retention endpoint. Its response contains counts. Storage contents, credentials, and room identifiers stay out of the response. Inspection leaves storage and connections untouched. A room with conflicting D1 records, unknown data, or ongoing work stays in place.
 
+The read-only `diagnose` mode reports exact D1 matches with the existing room generation separately from pending, uncertain, busy, or unrecognized rooms. Treat classification as an observation of each batch. Resolve incomplete states before recording a writer drain.
+
 Recovery requires reserved admission, enforced invitations, closed legacy claims, and a recorded legacy writer drain. Inspect every namespace API page while the drain marker is unset. Verify that older Worker deployments and pending legacy confirmations have converged before recording the drain. The room verifies the exact expired generation again in its storage transaction before restoring a missing alarm. The existing alarm owns reclamation and checks the live generation before deleting temporary storage. Retry the same batch after an uncertain request. An existing alarm, changed generation, or unavailable store prevents a new schedule. Read back the resulting storage counts before recording completion.
 
 The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.

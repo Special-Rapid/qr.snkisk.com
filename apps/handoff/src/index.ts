@@ -119,6 +119,10 @@ const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
 const historicalSessionFields = new Set(["code", "phrase", "expiresAt", "status", "web"]);
 const historicalWebFields = new Set(["id", "tokenHash", "label", "confirmed"]);
+const knownLinkedSessionFields = new Set([
+  ...historicalSessionFields, "mobile", "persistingPair", "pairRetryCount", "pairRetryAt", "revokeRequestedAt",
+  "revokeRequestedBy", "revokeRetryDelayMs", "revokePersisted", "connectorHeartbeatWrites",
+]);
 const PAIR_REVOKE_RETRY_MS = 5_000;
 const PAIR_COLLECTION_GRACE_MS = 30 * 24 * 60 * 60_000;
 const PAIR_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
@@ -319,6 +323,7 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   async inspectHistoricalRetention(mode: HistoricalPairMode): Promise<HistoricalPairDisposition> {
+    if (mode === "diagnose") return this.diagnoseHistoricalRetention();
     const records = await this.ctx.storage.list({ limit: 2 });
     if (records.size === 0) return "empty";
     if (records.size === 1 && Array.isArray(records.get(this.attemptsKey))) return "rate";
@@ -331,20 +336,7 @@ export class PairingRoom extends DurableObject<Env> {
     }
     if (records.size !== 1 || !this.hasKnownHistoricalShape(session)) return "unknown";
 
-    const state = await this.env.DB.prepare(`
-      SELECT
-        EXISTS (SELECT 1 FROM receivers WHERE id = ?2)
-          OR EXISTS (SELECT 1 FROM pairings WHERE id = ?1)
-          OR EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = ?1)
-          OR EXISTS (SELECT 1 FROM pair_admission_room_initializations WHERE code = ?1)
-          OR EXISTS (SELECT 1 FROM retired_pair_receipts WHERE code = ?1)
-          OR EXISTS (SELECT 1 FROM web_socket_leases WHERE code = ?1) AS retained,
-        EXISTS (SELECT 1 FROM pair_admission_state WHERE singleton = 1 AND enabled = 1)
-          AND EXISTS (SELECT 1 FROM pair_invitation_policy WHERE singleton = 1 AND required = 1)
-          AND EXISTS (SELECT 1 FROM mobile_enrollment_retention
-            WHERE singleton = 1 AND legacy_claims_closed = 1 AND legacy_drained_at > 0)
-            AS ready
-    `).bind(session.code, session.web.id).first<{ retained: number; ready: number }>();
+    const state = await this.readHistoricalRoomReferences(session);
     if (!state) return "unavailable";
     if (state.retained) return "protected";
     if (mode === "schedule" && (state.ready !== 1 || this.env.PAIR_ADMISSION_PROTOTYPE !== "true")) {
@@ -368,6 +360,72 @@ export class PairingRoom extends DurableObject<Env> {
     });
   }
 
+  private async readHistoricalRoomReferences(session: PairSession) {
+    const webHash = typeof session.web.tokenHash === "string" ? session.web.tokenHash : null;
+    const mobileId = typeof session.mobile?.id === "string" ? session.mobile.id : null;
+    const mobileHash = typeof session.mobile?.tokenHash === "string" ? session.mobile.tokenHash : null;
+    return this.env.DB.prepare(`
+      SELECT
+        EXISTS (SELECT 1 FROM receivers WHERE id = ?2)
+          OR EXISTS (SELECT 1 FROM pairings WHERE id = ?1)
+          OR EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM pair_admission_room_initializations WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM retired_pair_receipts WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM web_socket_leases WHERE code = ?1) AS retained,
+        EXISTS (SELECT 1 FROM pair_admission_state WHERE singleton = 1 AND enabled = 1)
+          AND EXISTS (SELECT 1 FROM pair_invitation_policy WHERE singleton = 1 AND required = 1)
+          AND EXISTS (SELECT 1 FROM mobile_enrollment_retention
+            WHERE singleton = 1 AND legacy_claims_closed = 1 AND legacy_drained_at > 0)
+            AS ready,
+        (SELECT CASE
+          WHEN p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL THEN 'linked'
+          WHEN p.revoked_at IS NOT NULL AND w.revoked_at IS NOT NULL THEN 'retired'
+        END FROM pairings p
+          JOIN receivers w ON w.id = p.web_receiver_id AND w.kind = 'web' AND w.token_hash = ?4
+          JOIN receivers m ON m.id = p.mobile_receiver_id AND m.kind = 'mobile' AND m.token_hash = ?5
+          WHERE p.id = ?1 AND p.web_receiver_id = ?2 AND p.mobile_receiver_id = ?3) AS settled
+    `).bind(session.code, session.web.id, mobileId, webHash, mobileHash)
+      .first<{ retained: number; ready: number; settled: "linked" | "retired" | null }>();
+  }
+
+  private async diagnoseHistoricalRetention(): Promise<HistoricalPairDisposition> {
+    // Read storage and alarm in one snapshot. The D1 join is an observation;
+    // scheduling still checks the live room independently.
+    const { records, alarm } = await this.ctx.storage.transaction(async transaction => ({
+      records: await transaction.list({ limit: 4 }),
+      alarm: await transaction.getAlarm(),
+    }));
+    if (records.size === 0) return alarm === null && this.historicalRoomIsIdle() ? "empty" : "busy";
+    const attempts = records.get(this.attemptsKey);
+    if (records.size === 1 && Array.isArray(attempts) && attempts.every(Number.isSafeInteger)) return "rate";
+    if ([...records.keys()].some(key => key !== this.sessionKey && key !== this.eventsKey)) return "unrecognized_storage";
+    const session = records.get(this.sessionKey) as PairSession | undefined;
+    if (session === undefined) return "unrecognized_storage";
+    if (!session || typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
+      || typeof session.web?.id !== "string" || !session.web.id
+      || !["pending", "expired", "paired", "revoked"].includes(session.status)) return "unrecognized_session";
+    if (!this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${session.code}`))) return "mismatched_room";
+
+    const state = await this.readHistoricalRoomReferences(session);
+    if (!state) return "unavailable";
+    const unfinished = session.persistingPair || session.pairRetryCount !== undefined || session.pairRetryAt !== undefined
+      || session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
+      || session.revokeRetryDelayMs !== undefined || (session.status === "revoked" && session.revokePersisted === false);
+    if (unfinished) return "uncertain";
+    if (this.hasConfirmedHistoricalLink(session)) {
+      if (session.status === "paired" && state.settled === "linked" && session.revokePersisted !== true) return "linked";
+      if (session.status === "revoked" && state.settled === "retired") return "retired";
+    }
+    if (!this.historicalRoomIsIdle()) return "busy";
+    if (session.status === "pending" && session.expiresAt > Date.now()) return "pending";
+    if (state.retained || session.mobile || session.status === "paired" || session.status === "revoked") return "uncertain";
+    if (records.size !== 1) return "unrecognized_storage";
+    if (!this.hasKnownHistoricalShape(session) || this.historicalRetentionDeadline(session, Date.now()) === null) {
+      return "unrecognized_session";
+    }
+    return alarm === null ? "eligible" : "scheduled";
+  }
+
   private historicalRoomIsIdle(): boolean {
     return !this.activeAlarms && !this.pairingWrite && !this.revocationWrite && !this.pendingWebSockets.size
       && this.ctx.getWebSockets().every(socket => socket.readyState === WebSocket.CLOSED);
@@ -379,6 +437,15 @@ export class PairingRoom extends DurableObject<Env> {
       && typeof session.web.label === "string"
       && Object.keys(session).every(key => historicalSessionFields.has(key))
       && Object.keys(session.web).every(key => historicalWebFields.has(key));
+  }
+
+  private hasConfirmedHistoricalLink(session: PairSession): boolean {
+    const { web, mobile } = session;
+    return Number.isSafeInteger(session.expiresAt) && session.expiresAt > 0 && typeof session.phrase === "string"
+      && Object.keys(session).every(key => knownLinkedSessionFields.has(key))
+      && [web, mobile].every(receiver => receiver?.confirmed === true && typeof receiver.id === "string"
+        && Boolean(receiver.id) && typeof receiver.tokenHash === "string" && /^[a-f0-9]{64}$/.test(receiver.tokenHash)
+        && typeof receiver.label === "string" && Object.keys(receiver).every(key => historicalWebFields.has(key)));
   }
 
   private async rearmHistoricalRetention(authenticatedWeb: SessionReceiver): Promise<void> {
