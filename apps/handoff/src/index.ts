@@ -8,6 +8,8 @@ import { expireIdleMobileEnrollments } from "./mobile-enrollment-retention";
 import { retiredPairForCredential } from "./retired-pair";
 import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
+import { invitationDigest, isUsablePairInvitation, readPairInvitationRequirement } from "./pair-invitation-store";
+import { handlePairInvitationAdmin, PAIR_INVITATION_ADMIN_PATH } from "./pair-invitation-admin";
 import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
 import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
 import { approvedPushEndpoint, deliverHandoffPush, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
@@ -1230,6 +1232,9 @@ export default {
     if (url.pathname === MOBILE_RELEASE_ADMIN_PATH) {
       return handleMobileReleaseAdmin(request, env, json, boundedHandoffRequest);
     }
+    if (url.pathname === PAIR_INVITATION_ADMIN_PATH) {
+      return handlePairInvitationAdmin(request, env, json, boundedHandoffRequest);
+    }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
     if (request.method === "GET" && url.pathname === "/api/v1/mobile/release-policy") {
@@ -1238,6 +1243,7 @@ export default {
 
     const createRequest = request.method === "POST" && url.pathname === "/api/v1/pairs";
     let admissionEpoch: number | undefined;
+    let invitationRequired = false;
     const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     const action = match?.[2]?.toLowerCase() ?? "";
     const mobileOperation = request.method === "GET" && url.pathname === "/api/v1/mobile/devices"
@@ -1265,11 +1271,15 @@ export default {
         return withCors(pairingCreationUnavailable(), request);
       }
 
-      if (createRequest && env.PAIR_ADMISSION_PROTOTYPE === "true") {
+      if (createRequest) {
         try {
-          const admission = await readAdmissionState(env.DB);
-          if (admission?.enabled !== 1) return withCors(pairingCreationUnavailable(), request);
-          admissionEpoch = admission.epoch;
+          invitationRequired = await readPairInvitationRequirement(env.DB);
+          if (env.PAIR_ADMISSION_PROTOTYPE === "true") {
+            const admission = await readAdmissionState(env.DB);
+            if (admission?.enabled !== 1) return withCors(pairingCreationUnavailable(), request);
+            admissionEpoch = admission.epoch;
+          }
+          if (invitationRequired && admissionEpoch === undefined) return withCors(pairingCreationUnavailable(), request);
         } catch {
           return withCors(pairingCreationUnavailable(), request);
         }
@@ -1312,6 +1322,18 @@ export default {
       const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
       if (body.receiver === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
       if (admissionEpoch !== undefined) {
+        let invitation: string | undefined;
+        if (invitationRequired) {
+          try {
+            const digest = await invitationDigest(body.invitation);
+            if (!digest || !await isUsablePairInvitation(env.DB, digest)) {
+              return withCors(json({ error: "pair_invitation_required" }, 403), request);
+            }
+            invitation = digest;
+          } catch {
+            return withCors(pairingCreationUnavailable(), request);
+          }
+        }
         const siteKey = env.PAIRING_TURNSTILE_SITE_KEY?.trim();
         const secret = env.PAIRING_TURNSTILE_SECRET?.trim();
         const hostname = env.PAIRING_TURNSTILE_HOSTNAME?.trim();
@@ -1323,7 +1345,7 @@ export default {
         const proof = await verifyPairAdmissionProof(body.proof, { secret, hostname });
         if (proof.status === "unavailable") return withCors(pairingCreationUnavailable(), request);
         if (proof.status === "invalid") return challengeRequired();
-        return createReservedWebPair(request, env, body, admissionEpoch, proof);
+        return createReservedWebPair(request, env, body, admissionEpoch, proof, invitation);
       }
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const code = createPairCode();
@@ -1955,7 +1977,7 @@ async function reconcileReservedRooms(env: Env, eventTime: number): Promise<void
 }
 
 async function createReservedWebPair(
-  request: Request, env: Env, body: Record<string, unknown>, epoch: number, proof: VerifiedPairAdmissionProof,
+  request: Request, env: Env, body: Record<string, unknown>, epoch: number, proof: VerifiedPairAdmissionProof, invitation?: string,
 ): Promise<Response> {
   try {
     for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -1973,7 +1995,7 @@ async function createReservedWebPair(
       const reserved = await reservePendingWebPair(env.DB, epoch, {
         code, receiverId, phrase, expiresAt, tokenHash: await hashToken(token),
         label: validateLabel(body.label, "このブラウザ"),
-      }, proof);
+      }, proof, invitation);
       if (reserved) return withPairCookie(json({ code, phrase, expiresAt, receiverId, attemptId: receiverId, token }), request, code);
     }
   } catch {

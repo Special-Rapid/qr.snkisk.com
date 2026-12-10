@@ -4,6 +4,7 @@ const key = "qr-scan-web-receiver";
 const preferencesKey = "qr-scan-web-receiver-preferences";
 const messages = {
     ja: {
+        pairInvitationTitle: "新しいPCへの招待", pairInvitationBody: "管理者から受け取った招待コードを入力してください。", pairInvitationLabel: "招待コード", pairInvitationContinue: "続ける", pairInvitationInvalid: "招待コードを確認できませんでした。新しい招待が必要な場合は管理者に連絡してください。",
         navInbox: "受信箱", navDevices: "デバイス", navSettings: "設定", navMenu: "メインメニュー", railNote: "スマホで読み取った内容を、このPCで安全に開けます。", progressLabel: "セットアップの進行状況", notificationForeground: "スマホから新しい読み取り結果が届きました。",
         setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", pairVerificationTitle: "連携の確認", pairVerificationBody: "確認を完了すると、連携コードを作成します。", pairVerificationCancel: "キャンセル", pairVerificationFailed: "連携の確認を完了できませんでした。もう一度試してください。", pairSaveFailed: "新しい連携コードを保存できませんでした。もう一度試してください。", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
         pairCodeEyebrow: "スマホで入力するコード", pairCodeKicker: "スマホで入力してください", pairCodeTitle: "スマホアプリを開いてコードを入力", pairCodeBody: "入力後、この画面に確認フレーズが表示されます。", pairPhraseLabel: "確認フレーズ", pairConfirm: "このPCで確認する", pairRestart: "別のコードを作る", pairWaiting: "スマホアプリでコードを入力してください。", pairClaimed: "がコードを入力しました。確認フレーズを見比べてから確認してください。", pairComplete: "連携が完了しました。", pairExpired: "連携コードの有効期限が切れました。もう一度作成してください。", pairRevoked: "この連携は解除されました。もう一度連携してください。", pairExpiry: "残り {{time}}",
@@ -13,6 +14,7 @@ const messages = {
         genericError: "通信に失敗しました。", rateLimited: "試行回数が多すぎます。少し待ってから試してください。", expired: "連携コードの有効期限が切れました。", unauthorized: "連携情報を確認できませんでした。", alreadyClaimed: "このコードは別のスマホで入力済みです。", invalidSubscription: "このブラウザでは通知を登録できませんでした。", linkExpired: "Chrome拡張の接続時間が切れました。もう一度試してください。", connectorFailure: "Chrome拡張を接続できませんでした。拡張を再読み込みしてから、もう一度接続してください。"
     },
     en: {
+        pairInvitationTitle: "Invitation for a new PC", pairInvitationBody: "Enter the invitation code you received from your administrator.", pairInvitationLabel: "Invitation code", pairInvitationContinue: "Continue", pairInvitationInvalid: "Could not verify the invitation. Contact your administrator if you need a new one.",
         navInbox: "Inbox", navDevices: "Devices", navSettings: "Settings", navMenu: "Main menu", railNote: "Open content scanned on your phone safely on this PC.", progressLabel: "Setup progress", notificationForeground: "A new scan result arrived from your phone.",
         setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", pairVerificationTitle: "Confirm pairing", pairVerificationBody: "Complete the check to create a pairing code.", pairVerificationCancel: "Cancel", pairVerificationFailed: "The check could not be completed. Please try again.", pairSaveFailed: "Could not save the new link code. Please try again.", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
         pairCodeEyebrow: "Enter this code on your phone", pairCodeKicker: "Use the phone app", pairCodeTitle: "Open the app and enter the code", pairCodeBody: "A confirmation phrase appears here after the code is entered.", pairPhraseLabel: "Confirmation phrase", pairConfirm: "Confirm on this PC", pairRestart: "Create another code", pairWaiting: "Enter the code in the phone app.", pairClaimed: " entered the code. Compare the confirmation phrase before confirming.", pairComplete: "Linking is complete.", pairExpired: "The link code expired. Create a new one.", pairRevoked: "This link was removed. Link again.", pairExpiry: "{{time}} remaining",
@@ -186,17 +188,36 @@ function verifyPairingInBrowser(siteKey) {
         }).catch(error => settle(undefined, error));
     });
 }
-async function requestPairingCode() {
-    const label = browserLabel();
+function promptPairingInvitation() {
+    const dialog = $("#pairing-invitation-dialog");
+    const input = $("#pairing-invitation");
+    dialog.returnValue = "";
+    return new Promise((resolve, reject) => {
+        dialog.addEventListener("close", () => {
+            const invitation = input.value;
+            input.value = "";
+            if (dialog.returnValue === "accept")
+                resolve(invitation);
+            else
+                reject(new DOMException("", "AbortError"));
+        }, { once: true });
+        dialog.showModal();
+    });
+}
+async function requestPairingCode(invitation) {
+    const body = { label: browserLabel(), invitation };
     try {
-        return await api("/api/v1/pairs", { method: "POST", body: { label } });
+        return await api("/api/v1/pairs", { method: "POST", body });
     }
     catch (error) {
         const reply = error;
+        if (!invitation && reply?.status === 403 && reply.code === "pair_invitation_required") {
+            return requestPairingCode(await promptPairingInvitation());
+        }
         if (reply?.status !== 428 || reply.code !== "pairing_proof_required" || !reply.siteKey)
             throw error;
         const proof = await verifyPairingInBrowser(reply.siteKey);
-        return await api("/api/v1/pairs", { method: "POST", body: { label, proof } });
+        return await api("/api/v1/pairs", { method: "POST", body: { ...body, proof } });
     }
 }
 async function startPairing() {
@@ -907,7 +928,9 @@ async function api(path, options = {}) {
         const failure = data;
         const code = failure?.error;
         const siteKey = typeof failure?.siteKey === "string" && failure.siteKey.length <= 128 ? failure.siteKey : undefined;
-        throw Object.assign(new Error(code === "pairing_proof_required" ? t("pairVerificationFailed") : apiMessage(code)), {
+        const message = code === "pair_invitation_required" ? t("pairInvitationInvalid")
+            : code === "pairing_proof_required" ? t("pairVerificationFailed") : apiMessage(code);
+        throw Object.assign(new Error(message), {
             status: response.status, code, siteKey,
         });
     }

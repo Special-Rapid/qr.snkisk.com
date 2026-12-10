@@ -6,9 +6,11 @@ import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
 import admissionMigration from '../migrations/0003_pair_admission_slots.sql?raw';
 import receiptsMigration from '../migrations/0007_retired_pair_receipts.sql?raw';
 import mobileRetentionMigration from '../migrations/0008_idle_mobile_enrollments.sql?raw';
+import pairInvitationMigration from '../migrations/0010_pair_invitations.sql?raw';
 import worker from '../src/index';
 import { hashToken } from '../src/protocol';
 import { pairAdmissionProofAction } from '../src/pair-admission-proof';
+import { issuePairInvitation } from '../src/pair-invitation-store';
 
 const verificationConfig = {
   PAIRING_TURNSTILE_SITE_KEY: 'fixture-site-key',
@@ -96,8 +98,8 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
   afterEach(() => vi.restoreAllMocks());
 
   beforeAll(async () => {
-    for (const migration of [receiversMigration, channelsMigration, admissionMigration, receiptsMigration, mobileRetentionMigration]) {
-      const statements = migration.replace(/^--.*$/gm, '').split(/;\s*\n(?=(?:ALTER|CREATE|INSERT|UPDATE|$))/)
+    for (const migration of [receiversMigration, channelsMigration, admissionMigration, receiptsMigration, mobileRetentionMigration, pairInvitationMigration]) {
+      const statements = migration.replace(/^--.*$/gm, '').split(/;\s*\n(?=(?:ALTER|CREATE|INSERT|UPDATE|WITH|$))/)
         .map(statement => statement.trim()).filter(Boolean);
       await env.DB.batch(statements.map(statement => env.DB.prepare(statement)));
     }
@@ -120,7 +122,60 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       env.DB.prepare('INSERT INTO pair_admission_slots (id) VALUES (1)'),
       env.DB.prepare('INSERT INTO pair_admission_proofs (id) VALUES (1), (2), (3), (4), (5)'),
       env.DB.prepare('UPDATE pair_admission_state SET enabled=0, epoch=epoch+1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_invitation_policy SET required=0 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_invitation_slots SET digest=NULL, operation_id=NULL, expires_at=NULL'),
     ]);
+  });
+
+  it('requires an invitation and consumes it with exactly one committed reservation', async () => {
+    await env.DB.batch([
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1'),
+      env.DB.prepare('INSERT INTO pair_admission_slots (id) VALUES (2)'),
+    ]);
+    const existing = await reservedLink(await post('pairs', {}));
+    const existingToken = await claimAndConfirmWeb(existing);
+    const confirmMobile = (link: typeof existing, token: string) => post(`pairs/${link.code}/confirm`, {
+      role: 'mobile', token, attemptId: link.attemptId,
+    });
+    await expect((await confirmMobile(existing, existingToken)).json()).resolves.toMatchObject({ status: 'paired' });
+    await env.DB.prepare('UPDATE pair_invitation_policy SET required=1 WHERE singleton=1').run();
+    const missing = await createPair({ proof: 'fixture-proof' });
+    expect(missing.status).toBe(403);
+    await expect(missing.json()).resolves.toEqual({ error: 'pair_invitation_required' });
+    const operationId = crypto.randomUUID();
+    const issued = await issuePairInvitation(env.DB, operationId);
+    expect(issued).not.toBeNull();
+    const responses = await Promise.all([0, 1].map(() => createPair({ invitation: issued?.invitation, proof: crypto.randomUUID() })));
+    expect(responses.filter((response) => response.status === 200)).toHaveLength(1);
+    await expect(env.DB.prepare('SELECT COUNT(*) FROM pair_admission_slots WHERE invited_generation = generation').first('COUNT(*)')).resolves.toBe(1);
+    await expect(env.DB.prepare('SELECT COUNT(*) FROM pair_invitation_slots WHERE digest IS NOT NULL').first('COUNT(*)')).resolves.toBe(0);
+    await expect(issuePairInvitation(env.DB, operationId)).resolves.toBeNull();
+    const link = await reservedLink(responses.find(response => response.status === 200)!);
+    const token = await claimAndConfirmWeb(link);
+    await expect((await confirmMobile(link, token)).json()).resolves.toMatchObject({ status: 'paired' });
+    const previous = await SELF.fetch(`https://qr.test/api/v1/pairs/${existing.code}/status`, { headers: { cookie: existing.cookie } });
+    await expect(previous.json()).resolves.toMatchObject({ status: 'paired', code: existing.code });
+    await expect(env.DB.prepare('SELECT COUNT(*) FROM pairings WHERE revoked_at IS NULL').first('COUNT(*)')).resolves.toBe(2);
+  });
+
+  it('preserves the invitation if the reservation batch aborts', async () => {
+    await env.DB.batch([
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1, epoch=epoch+1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_invitation_policy SET required=1 WHERE singleton=1'),
+      env.DB.prepare(`CREATE TRIGGER test_proof_write_abort BEFORE UPDATE ON pair_admission_proofs
+        BEGIN SELECT RAISE(ABORT, 'fixture interrupted proof write'); END`),
+    ]);
+    const issued = await issuePairInvitation(env.DB, crypto.randomUUID());
+    expect(issued).not.toBeNull();
+    try {
+      const blocked = await createPair({ invitation: issued?.invitation, proof: crypto.randomUUID() });
+      expect(blocked.status).toBe(503);
+      await expect(env.DB.prepare('SELECT COUNT(*) FROM pair_invitation_slots WHERE digest IS NOT NULL').first('COUNT(*)')).resolves.toBe(1);
+      await expect(env.DB.prepare('SELECT COUNT(*) FROM pair_admission_slots WHERE code IS NOT NULL').first('COUNT(*)')).resolves.toBe(0);
+    } finally {
+      await env.DB.prepare('DROP TRIGGER test_proof_write_abort').run();
+    }
+    expect((await createPair({ invitation: issued?.invitation, proof: crypto.randomUUID() })).status).toBe(200);
   });
 
   it('requires proof and keeps existing reservation status available during verifier failure', async () => {

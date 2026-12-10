@@ -36,16 +36,18 @@ export async function clearRetiredAdmissionSlots(db: D1Database, cutoff: number)
 }
 
 export async function reservePendingWebPair(
-  db: D1Database, epoch: number, pair: PendingWebPair, proof: VerifiedPairAdmissionProof,
+  db: D1Database, epoch: number, pair: PendingWebPair, proof: VerifiedPairAdmissionProof, invitation?: string,
 ): Promise<boolean> {
   const now = Date.now();
   const oldestProof = "FROM pair_admission_proofs ORDER BY expires_at, id LIMIT 1";
+  const invitationValues = invitation === undefined ? [] : [invitation];
+  const invitationAssignment = invitation === undefined ? "" : ", invitation_digest = ?11";
   const reservation = db.prepare(`
     UPDATE pair_admission_slots
     SET generation = generation + 1, code = ?1, receiver_id = ?2,
         token_hash = ?3, phrase = ?4, label = ?5, expires_at = ?6,
         mobile_id = NULL, mobile_hash = NULL, mobile_label = NULL, mobile_existing = 0,
-        web_confirmed = 0, mobile_confirmed = 0, confirm_retry_at = 0
+        web_confirmed = 0, mobile_confirmed = 0, confirm_retry_at = 0${invitationAssignment}
     WHERE id = (
       SELECT COALESCE(
         (SELECT s.id FROM pair_admission_slots s
@@ -68,7 +70,7 @@ export async function reservePendingWebPair(
       AND (SELECT expires_at ${oldestProof}) <= unixepoch('subsec') * 1000
     RETURNING id
   `).bind(pair.code, pair.receiverId, pair.tokenHash, pair.phrase, pair.label, pair.expiresAt, epoch, now,
-    proof.expiresAt, proof.digest);
+    proof.expiresAt, proof.digest, ...invitationValues);
   // A new browser identity and credential bind this exact reservation to the proof.
   // D1 compares proof expiry and replay-row expiry at the same clock instant.
   // The oldest row cannot change inside this transaction before it is consumed.
