@@ -213,7 +213,7 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await expect(paired.inspectHistoricalRetention('diagnose')).resolves.toBe('linked');
     await expect(retired.inspectHistoricalRetention('diagnose')).resolves.toBe('retired');
     await expect(pending.inspectHistoricalRetention('diagnose')).resolves.toBe('pending');
-    await expect(interrupted.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
+    await expect(interrupted.inspectHistoricalRetention('diagnose')).resolves.toBe('interrupted_confirmation');
     await expect(conflicting.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
     await expect(unknown.inspectHistoricalRetention('diagnose')).resolves.toBe('unrecognized_session');
     await expect(extraStorage.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_events');
@@ -338,6 +338,58 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       expect(await state.storage.get('handoff-events')).toEqual([{ expiresAt: 1 }]);
     });
     await env.DB.prepare("DELETE FROM retired_pair_receipts WHERE code='JKL6M7NP'").run();
+  });
+
+  it('clears an exact abandoned session only with an empty queue and no fresh or confirmed link', async () => {
+    const now = Date.now();
+    const pastGrace = now - 25 * 60 * 60_000;
+    const tokenHash = await hashToken('unlinked-fixture');
+    const seed = async (code: string, queue: unknown[], extra?: Record<string, unknown>) => {
+      const room = env.PAIR_DO.getByName(`pair:${code}`);
+      await runInDurableObject(room, async (_, state) => {
+        await state.storage.put('pair-session', {
+          code, status: 'expired', expiresAt: pastGrace, phrase: 'Fixture',
+          web: { id: `legacy-${code}`, tokenHash, confirmed: false, label: 'Fixture Web' },
+          ...extra,
+        });
+        await state.storage.put('handoff-events', queue);
+      });
+      return room;
+    };
+    const abandoned = await seed('WE4RT6YB', []);
+    const referenced = await seed('FG6HJK3M', []);
+    const beforeGrace = await seed('QRT2UW5V', [], { expiresAt: now - 60_000 });
+    const confirmed = await seed('T7BCDE6F', [], {
+      web: { id: 'confirmed-web', tokenHash, confirmed: true, label: 'Fixture Web' },
+    });
+    const previousEvent = await seed('PJ4K5LMN', [
+      { id: 'event', data: 'fixture', createdAt: pastGrace - 1000, expiresAt: pastGrace + 1000 },
+    ]);
+    const claimed = await seed('BV2F45HU', [], {
+      mobile: { id: 'fixture-mobile', tokenHash, confirmed: false, label: 'Fixture phone' },
+    });
+    await env.DB.batch([
+      env.DB.prepare('UPDATE pair_invitation_policy SET required=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_claims_closed=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1 WHERE singleton=1'),
+    ]);
+    await expect(abandoned.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_unlinked_session');
+    await expect(abandoned.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('unavailable');
+    await env.DB.prepare('UPDATE pair_admission_state SET enabled=0 WHERE singleton=1').run();
+    await env.DB.prepare(
+      "INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES ('legacy-FG6HJK3M','web',?,'Fixture',?)",
+    ).bind(tokenHash, pastGrace).run();
+    await expect(previousEvent.inspectHistoricalRetention('diagnose')).resolves.toBe('session_with_expired_events');
+    await expect(claimed.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claimed');
+    for (const protectedRoom of [referenced, beforeGrace, confirmed, previousEvent, claimed]) {
+      await expect(protectedRoom.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('protected');
+      await runInDurableObject(protectedRoom, async (_, state) => {
+        expect((await state.storage.list()).size).toBe(2);
+      });
+    }
+    await expect(abandoned.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('cleared');
+    await expect(abandoned.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('empty');
+    await expect(abandoned.inspectHistoricalRetention('diagnose')).resolves.toBe('empty');
   });
 
   it('requires an invitation and consumes it with exactly one committed reservation', async () => {
