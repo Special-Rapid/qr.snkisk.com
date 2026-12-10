@@ -331,6 +331,7 @@ export class PairingRoom extends DurableObject<Env> {
   async inspectHistoricalRetention(mode: HistoricalPairMode): Promise<HistoricalPairDisposition> {
     if (mode === "diagnose") return this.diagnoseHistoricalRetention();
     if (mode === "cleanup-events") return this.cleanupHistoricalEvents();
+    if (mode === "cleanup-unlinked") return this.cleanupUnlinkedHistoricalSession();
     const records = await this.ctx.storage.list({ limit: 2 });
     if (records.size === 0) return "empty";
     if (records.size === 1 && Array.isArray(records.get(this.attemptsKey))) return "rate";
@@ -425,10 +426,13 @@ export class PairingRoom extends DurableObject<Env> {
 
     const state = await this.readHistoricalRoomReferences(session);
     if (!state) return "unavailable";
-    const unfinished = session.persistingPair || session.pairRetryCount !== undefined || session.pairRetryAt !== undefined
-      || session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
-      || session.revokeRetryDelayMs !== undefined || (session.status === "revoked" && session.revokePersisted === false);
-    if (unfinished) return "uncertain";
+    if (session.persistingPair || session.pairRetryCount !== undefined || session.pairRetryAt !== undefined) {
+      return "interrupted_confirmation";
+    }
+    if (session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
+      || session.revokeRetryDelayMs !== undefined || (session.status === "revoked" && session.revokePersisted === false)) {
+      return "interrupted_revocation";
+    }
     if (this.hasConfirmedHistoricalLink(session)) {
       if (session.status === "paired" && state.settled === "linked" && session.revokePersisted !== true) return "linked";
       if (session.status === "revoked" && state.settled === "retired") return "retired";
@@ -436,8 +440,18 @@ export class PairingRoom extends DurableObject<Env> {
     if (!this.historicalRoomIsIdle()) return "busy";
     if (session.status === "pending" && session.expiresAt > Date.now()) return "pending";
     if (state.active) return "active_inconsistent";
+    if (!state.retained && session.status === "revoked" && session.revokePersisted === true) return "terminal_without_reference";
+    if (!state.retained && session.mobile && (session.status === "pending" || session.status === "expired")
+      && Number.isSafeInteger(session.expiresAt) && session.expiresAt <= Date.now()) return "expired_claimed";
     if (state.retained || session.mobile || session.status === "paired" || session.status === "revoked") return "uncertain";
-    if (records.size !== 1) return "session_with_events";
+    if (records.size !== 1) {
+      if (this.unlinkedHistoricalSession(records, Date.now()) && alarm === null) return "expired_unlinked_session";
+      const events = records.get(this.eventsKey);
+      if (Array.isArray(events) && events.length && this.historicalEventState(events) === "expired_events") {
+        return "session_with_expired_events";
+      }
+      return "session_with_events";
+    }
     if (!this.hasKnownHistoricalShape(session) || this.historicalRetentionDeadline(session, Date.now()) === null) {
       return "unrecognized_session";
     }
@@ -505,6 +519,45 @@ export class PairingRoom extends DurableObject<Env> {
       if (current !== "expired_events") return current;
       if (!this.historicalRoomIsIdle()) return "busy";
       await transaction.delete(this.eventsKey);
+      return "cleared";
+    });
+  }
+
+  private unlinkedHistoricalSession(records: Map<string, unknown>, now: number): PairSession | null {
+    const events = records.get(this.eventsKey);
+    if (records.size !== 2 || !Array.isArray(events) || events.length !== 0) return null;
+    const session = records.get(this.sessionKey) as PairSession | undefined;
+    if (!session || typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
+      || !this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${session.code}`))
+      || !this.hasKnownHistoricalShape(session) || this.historicalRetentionDeadline(session, now) === null
+      || session.expiresAt + EXPIRED_PAIR_RETENTION_MS > now) return null;
+    return session;
+  }
+
+  private async cleanupUnlinkedHistoricalSession(): Promise<HistoricalPairDisposition> {
+    if (this.env.PAIR_ADMISSION_PROTOTYPE !== "true") return "unavailable";
+    const previous = await this.ctx.storage.list({ limit: 3 });
+    if (!previous.size) return "empty";
+    const session = this.unlinkedHistoricalSession(previous, Date.now());
+    if (!session) return "protected";
+    const [gate, references] = await Promise.all([
+      this.readHistoricalEventReferences(),
+      this.readHistoricalRoomReferences(session),
+    ]);
+    if (!gate?.ready || !references) return "unavailable";
+    if (gate.retained || references.retained) return "protected";
+
+    return this.ctx.storage.transaction(async transaction => {
+      if (!this.historicalRoomIsIdle() || await transaction.getAlarm() !== null) return "busy";
+      const records = await transaction.list({ limit: 3 });
+      if (!records.size) return "empty";
+      const current = this.unlinkedHistoricalSession(records, Date.now());
+      if (!current || current.code !== session.code || current.expiresAt !== session.expiresAt
+        || current.status !== session.status || current.phrase !== session.phrase
+        || current.web.id !== session.web.id || current.web.tokenHash !== session.web.tokenHash
+        || current.web.label !== session.web.label) return "protected";
+      if (!this.historicalRoomIsIdle()) return "busy";
+      await transaction.delete([this.sessionKey, this.eventsKey]);
       return "cleared";
     });
   }
