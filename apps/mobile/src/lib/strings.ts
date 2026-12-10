@@ -64,6 +64,8 @@ export type StringKey =
   | 'confirmThisPhone'
   | 'pairingMessage'
   | 'pairingInputStatus'
+  | 'pairingRegistrationUnavailable'
+  | 'pairingRegistrationRetry'
   | 'pairingRetry'
   | 'pairingBack'
   | 'pairRemove'
@@ -166,7 +168,9 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     confirmPhrase: '確認フレーズ',
     confirmThisPhone: 'このスマホで確認する',
     pairingMessage: 'PCにも同じ確認フレーズが表示されます。見比べてください。',
-    pairingInputStatus: '接続情報を確認できませんでした。アプリを開き直してから、もう一度試してください。',
+    pairingInputStatus: '接続情報を確認できませんでした。通信状態を確認して、もう一度試してください。',
+    pairingRegistrationUnavailable: '保存したスマホ登録を確認できませんでした。PCに表示されるコードで連携し直してください。',
+    pairingRegistrationRetry: '接続情報を再確認',
     pairingRetry: '確認中…',
     pairingBack: 'スキャン画面へ戻る',
     pairRemove: '解除',
@@ -229,7 +233,7 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     imageScanEyebrow: '画像読取',
     imageScanTitle: '画像を選んで読み取る',
     imageScanBody: '写真やスクリーンショットから、QRコード・バーコード・URL文字列をこの端末だけで読み取ります。',
-    imageScanShared: '共有した画像',
+    imageScanShared: '以前に共有した画像',
     imageScanSharedItem: '画像{{number}} · {{time}}に共有',
     imageScanChoose: '画像を選ぶ',
     imageScanChoosing: '画像を選択中…',
@@ -301,7 +305,9 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     confirmPhrase: 'Confirmation phrase',
     confirmThisPhone: 'Confirm on this phone',
     pairingMessage: 'The same confirmation phrase appears on the PC. Compare both screens.',
-    pairingInputStatus: 'Could not check connection info. Reopen the app and try again.',
+    pairingInputStatus: 'Could not check connection info. Check your connection and try again.',
+    pairingRegistrationUnavailable: 'This phone could not be verified. Use the code shown on your PC to link it again.',
+    pairingRegistrationRetry: 'Check connection again',
     pairingRetry: 'Checking…',
     pairingBack: 'Back to scanner',
     pairRemove: 'Remove',
@@ -364,7 +370,7 @@ const messages: Record<ResolvedLocale, Record<StringKey, string>> = {
     imageScanEyebrow: 'Image scan',
     imageScanTitle: 'Choose an image to scan',
     imageScanBody: 'Read QR codes, barcodes, and URL text from a photo or screenshot entirely on this device.',
-    imageScanShared: 'Shared images',
+    imageScanShared: 'Previously shared images',
     imageScanSharedItem: 'Image {{number}} · Shared at {{time}}',
     imageScanChoose: 'Choose image',
     imageScanChoosing: 'Choosing image…',
