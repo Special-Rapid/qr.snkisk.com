@@ -10,6 +10,8 @@ import { pairStorageAtCapacity } from "./pair-storage-budget";
 import { hasPairAdmissionProof, verifyPairAdmissionProof, type VerifiedPairAdmissionProof } from "./pair-admission-proof";
 import { invitationDigest, isUsablePairInvitation, readPairInvitationRequirement } from "./pair-invitation-store";
 import { handlePairInvitationAdmin, PAIR_INVITATION_ADMIN_PATH } from "./pair-invitation-admin";
+import { handleHistoricalPairRetention, HISTORICAL_PAIR_RETENTION_PATH, type HistoricalPairDisposition,
+  type HistoricalPairMode } from "./historical-pair-retention-admin";
 import { drainLegacyWebSockets } from "./web-socket-legacy-rollout";
 import { claimWebSocketRetirements, releaseWebSocket, reserveWebSocket, scheduleWebSocketRetirement, webSocketRoomLimit, webSocketSource } from "./web-socket-leases";
 import { approvedPushEndpoint, deliverHandoffPush, PUSH_DELIVERY_MS, sendHandoffPush, type DeliveryChannel } from "./push";
@@ -115,6 +117,8 @@ const RATE_WINDOW_MS = 60_000;
 const PAIR_PERSIST_RETRY_MS = 5_000;
 const MAX_PAIR_PERSIST_ATTEMPTS = 5;
 const EXPIRED_PAIR_RETENTION_MS = 24 * 60 * 60 * 1000;
+const historicalSessionFields = new Set(["code", "phrase", "expiresAt", "status", "web"]);
+const historicalWebFields = new Set(["id", "tokenHash", "label", "confirmed"]);
 const PAIR_REVOKE_RETRY_MS = 5_000;
 const PAIR_COLLECTION_GRACE_MS = 30 * 24 * 60 * 60_000;
 const PAIR_RECEIPT_TTL_MS = 7 * 24 * 60 * 60_000;
@@ -312,6 +316,69 @@ export class PairingRoom extends DurableObject<Env> {
       || session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
       || session.revokeRetryDelayMs !== undefined || session.revokePersisted !== undefined) return null;
     return session.status === "pending" ? now : Math.max(now, session.expiresAt + EXPIRED_PAIR_RETENTION_MS);
+  }
+
+  async inspectHistoricalRetention(mode: HistoricalPairMode): Promise<HistoricalPairDisposition> {
+    const records = await this.ctx.storage.list({ limit: 2 });
+    if (records.size === 0) return "empty";
+    if (records.size === 1 && Array.isArray(records.get(this.attemptsKey))) return "rate";
+
+    const session = records.get(this.sessionKey) as PairSession | undefined;
+    if (!session || typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
+      || !this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${session.code}`))) return "unknown";
+    if (!this.historicalRoomIsIdle() || this.historicalRetentionDeadline(session, Date.now()) === null) {
+      return "protected";
+    }
+    if (records.size !== 1 || !this.hasKnownHistoricalShape(session)) return "unknown";
+
+    const state = await this.env.DB.prepare(`
+      SELECT
+        EXISTS (SELECT 1 FROM receivers WHERE id = ?2)
+          OR EXISTS (SELECT 1 FROM pairings WHERE id = ?1)
+          OR EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM pair_admission_room_initializations WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM retired_pair_receipts WHERE code = ?1)
+          OR EXISTS (SELECT 1 FROM web_socket_leases WHERE code = ?1) AS retained,
+        EXISTS (SELECT 1 FROM pair_admission_state WHERE singleton = 1 AND enabled = 1)
+          AND EXISTS (SELECT 1 FROM pair_invitation_policy WHERE singleton = 1 AND required = 1)
+          AND EXISTS (SELECT 1 FROM mobile_enrollment_retention
+            WHERE singleton = 1 AND legacy_claims_closed = 1 AND legacy_drained_at > 0)
+            AS ready
+    `).bind(session.code, session.web.id).first<{ retained: number; ready: number }>();
+    if (!state) return "unavailable";
+    if (state.retained) return "protected";
+    if (mode === "schedule" && (state.ready !== 1 || this.env.PAIR_ADMISSION_PROTOTYPE !== "true")) {
+      return "unavailable";
+    }
+
+    return this.ctx.storage.transaction(async transaction => {
+      if (!this.historicalRoomIsIdle()) return "protected";
+      const currentRecords = await transaction.list({ limit: 2 });
+      if (currentRecords.size === 0) return "empty";
+      const current = currentRecords.get(this.sessionKey) as PairSession | undefined;
+      if (!current || currentRecords.size !== 1 || !this.hasKnownHistoricalShape(current)) return "unknown";
+      const deadline = this.historicalRetentionDeadline(current, Date.now());
+      if (deadline === null || current.code !== session.code || current.expiresAt !== session.expiresAt
+        || current.web.id !== session.web.id || current.web.tokenHash !== session.web.tokenHash) return "protected";
+      if (await transaction.getAlarm() !== null) return "scheduled";
+      if (mode === "inspect") return "eligible";
+      if (!this.historicalRoomIsIdle()) return "protected";
+      await transaction.setAlarm(deadline);
+      return "scheduled";
+    });
+  }
+
+  private historicalRoomIsIdle(): boolean {
+    return !this.activeAlarms && !this.pairingWrite && !this.revocationWrite && !this.pendingWebSockets.size
+      && this.ctx.getWebSockets().every(socket => socket.readyState === WebSocket.CLOSED);
+  }
+
+  private hasKnownHistoricalShape(session: PairSession): boolean {
+    return typeof session.phrase === "string" && typeof session.web?.id === "string" && Boolean(session.web.id)
+      && typeof session.web.tokenHash === "string" && /^[a-f0-9]{64}$/.test(session.web.tokenHash)
+      && typeof session.web.label === "string"
+      && Object.keys(session).every(key => historicalSessionFields.has(key))
+      && Object.keys(session.web).every(key => historicalWebFields.has(key));
   }
 
   private async rearmHistoricalRetention(authenticatedWeb: SessionReceiver): Promise<void> {
@@ -1234,6 +1301,10 @@ export default {
     }
     if (url.pathname === PAIR_INVITATION_ADMIN_PATH) {
       return handlePairInvitationAdmin(request, env, json, boundedHandoffRequest);
+    }
+    if (url.pathname === HISTORICAL_PAIR_RETENTION_PATH) {
+      return handleHistoricalPairRetention(request, env, json, boundedHandoffRequest, (id, mode) =>
+        env.PAIR_DO.get(env.PAIR_DO.idFromString(id)).inspectHistoricalRetention(mode));
     }
     if (!url.pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
     if (request.method === "OPTIONS") return new Response(null, { headers: corsHeaders(request) });
