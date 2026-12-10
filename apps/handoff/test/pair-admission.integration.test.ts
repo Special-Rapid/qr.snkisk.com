@@ -380,7 +380,7 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       "INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES ('legacy-FG6HJK3M','web',?,'Fixture',?)",
     ).bind(tokenHash, pastGrace).run();
     await expect(previousEvent.inspectHistoricalRetention('diagnose')).resolves.toBe('session_with_expired_events');
-    await expect(claimed.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claimed');
+    await expect(claimed.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_abandoned_claim');
     for (const protectedRoom of [referenced, beforeGrace, confirmed, previousEvent, claimed]) {
       await expect(protectedRoom.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('protected');
       await runInDurableObject(protectedRoom, async (_, state) => {
@@ -390,6 +390,39 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await expect(abandoned.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('cleared');
     await expect(abandoned.inspectHistoricalRetention('cleanup-unlinked')).resolves.toBe('empty');
     await expect(abandoned.inspectHistoricalRetention('diagnose')).resolves.toBe('empty');
+
+    const phone = { id: 'referenced-phone', tokenHash, confirmed: false, label: 'Fixture phone' };
+    const registered = await seed('AB3CDE6F', [], { mobile: phone });
+    const confirmedPhone = await seed('GH4JKL5M', [], { mobile: { ...phone, id: 'confirmed-phone', confirmed: true } });
+    const retry = await seed('NP6QRT7U', [], { mobile: { ...phone, id: 'retry-phone' }, pairRetryAt: now });
+    const pendingAlarm = await seed('VW2XYB3C', [], { mobile: { ...phone, id: 'alarm-phone' } });
+    await runInDurableObject(pendingAlarm, async (_, state) => {
+      await state.storage.setAlarm(now + 60 * 60_000);
+    });
+    const nonempty = await seed('DE3FGH4J', [
+      { id: 'event', data: 'fixture', createdAt: pastGrace - 1000, expiresAt: pastGrace + 1000 },
+    ], { mobile: { ...phone, id: 'queued-phone' } });
+    await env.DB.prepare(
+      "INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES (?,'mobile',?,'Fixture',?)",
+    ).bind(phone.id, tokenHash, pastGrace).run();
+    await expect(registered.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_claimed');
+    for (const protectedRoom of [registered, confirmedPhone, retry, nonempty]) {
+      await expect(protectedRoom.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('protected');
+      await runInDurableObject(protectedRoom, async (_, state) => {
+        expect((await state.storage.list()).size).toBe(2);
+      });
+    }
+    await expect(pendingAlarm.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('busy');
+    await expect(claimed.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('cleared');
+    await expect(claimed.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('empty');
+    expect(await env.DB.prepare("SELECT id FROM receivers WHERE id = ?").bind(phone.id).first("id")).toBe(phone.id);
+
+    const noQueue = await seed('KL5MNP6Q', [], { mobile: { ...phone, id: 'no-queue-phone' } });
+    await runInDurableObject(noQueue, async (_, state) => {
+      await state.storage.delete('handoff-events');
+    });
+    await expect(noQueue.inspectHistoricalRetention('diagnose')).resolves.toBe('expired_abandoned_claim');
+    await expect(noQueue.inspectHistoricalRetention('cleanup-expired-claim')).resolves.toBe('cleared');
   });
 
   it('requires an invitation and consumes it with exactly one committed reservation', async () => {
