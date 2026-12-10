@@ -151,7 +151,11 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await runInDurableObject(unknown, async (_, ctx) => {
       await ctx.storage.put('pair-session', { ...fixtureSession('GH4JKL5M'), unrecognized: true });
     });
-    const pairedSession = { ...fixtureSession('JP6QRT7V'), status: 'paired' };
+    const pairedSession = {
+      ...fixtureSession('JP6QRT7V'), status: 'paired',
+      web: { ...fixtureSession('JP6QRT7V').web, confirmed: true },
+      mobile: { id: 'fixture-paired-mobile', tokenHash, confirmed: true, label: 'Fixture phone' },
+    };
     await runInDurableObject(paired, async (_, ctx) => {
       await ctx.storage.put('pair-session', pairedSession);
       const socket = new WebSocketPair();
@@ -168,6 +172,62 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
     await env.DB.prepare("INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES (?, 'web', ?, 'PC', ?)").bind(
       'web-CD3FGH4J', tokenHash, expiry,
     ).run();
+
+    const retired = env.PAIR_DO.getByName('pair:BU27EF9W');
+    const retiredSession = {
+      ...fixtureSession('BU27EF9W'), status: 'revoked',
+      web: { ...fixtureSession('BU27EF9W').web, confirmed: true },
+      mobile: pairedSession.mobile, revokePersisted: true,
+    };
+    const pending = env.PAIR_DO.getByName('pair:NR3M2RW7');
+    const interrupted = env.PAIR_DO.getByName('pair:ENE3X642');
+    const extraStorage = env.PAIR_DO.getByName('pair:CVUK36MZ');
+    const mismatch = env.PAIR_DO.getByName('pair:MT38WE2F');
+    await runInDurableObject(retired, async (_, ctx) => {
+      await ctx.storage.put('pair-session', retiredSession);
+    });
+    await runInDurableObject(pending, async (_, ctx) => {
+      await ctx.storage.put('pair-session', { ...fixtureSession('NR3M2RW7'), status: 'pending', expiresAt: Date.now() + 60_000 });
+    });
+    await runInDurableObject(interrupted, async (_, ctx) => {
+      await ctx.storage.put('pair-session', { ...fixtureSession('ENE3X642'), persistingPair: true, mobile: pairedSession.mobile });
+    });
+    await runInDurableObject(extraStorage, async (_, ctx) => {
+      await ctx.storage.put('handoff-events', []);
+    });
+    await runInDurableObject(mismatch, async (_, ctx) => {
+      await ctx.storage.put('pair-session', fixtureSession('AB2CDE3F'));
+    });
+    const receiver = env.DB.prepare("INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES (?, ?, ?, 'Fixture', ?)");
+    const pairing = env.DB.prepare(
+      'INSERT INTO pairings (id, web_receiver_id, mobile_receiver_id, created_at, revoked_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    await env.DB.batch([
+      receiver.bind(pairedSession.web.id, 'web', tokenHash, expiry),
+      receiver.bind(retiredSession.web.id, 'web', tokenHash, expiry),
+      receiver.bind(pairedSession.mobile.id, 'mobile', tokenHash, expiry),
+      pairing.bind('JP6QRT7V', pairedSession.web.id, pairedSession.mobile.id, expiry, null),
+      pairing.bind('BU27EF9W', retiredSession.web.id, retiredSession.mobile.id, expiry, expiry),
+      env.DB.prepare('UPDATE receivers SET revoked_at = ? WHERE id = ?').bind(expiry, retiredSession.web.id),
+    ]);
+    await expect(paired.inspectHistoricalRetention('diagnose')).resolves.toBe('linked');
+    await expect(retired.inspectHistoricalRetention('diagnose')).resolves.toBe('retired');
+    await expect(pending.inspectHistoricalRetention('diagnose')).resolves.toBe('pending');
+    await expect(interrupted.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
+    await expect(conflicting.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
+    await expect(unknown.inspectHistoricalRetention('diagnose')).resolves.toBe('unrecognized_session');
+    await expect(extraStorage.inspectHistoricalRetention('diagnose')).resolves.toBe('unrecognized_storage');
+    await expect(mismatch.inspectHistoricalRetention('diagnose')).resolves.toBe('mismatched_room');
+    await expect(rate.inspectHistoricalRetention('diagnose')).resolves.toBe('rate');
+    await expect(historical.inspectHistoricalRetention('diagnose')).resolves.toBe('eligible');
+    await runInDurableObject(retired, async (_, ctx) => {
+      await ctx.storage.put('pair-session', { ...retiredSession, web: { ...retiredSession.web, confirmed: false } });
+    });
+    await expect(retired.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
+    await runInDurableObject(retired, async (_, ctx) => {
+      await ctx.storage.put('pair-session', { ...retiredSession, mobile: { ...retiredSession.mobile, tokenHash: 'f'.repeat(64) } });
+    });
+    await expect(retired.inspectHistoricalRetention('diagnose')).resolves.toBe('uncertain');
 
     await expect(historical.inspectHistoricalRetention('inspect')).resolves.toBe('eligible');
     await expect(historical.inspectHistoricalRetention('schedule')).resolves.toBe('unavailable');

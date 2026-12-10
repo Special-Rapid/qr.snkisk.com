@@ -41,10 +41,10 @@ it("allows the configured operator to read and publish a confirmed policy revisi
     const token = await sign(operator, audience);
     const access = { "cf-access-jwt-assertion": token };
     const room = env.PAIR_DO.idFromName("rate:empty-retention-admin-fixture").toString();
-    const inspectRooms = (ids: string[], proof: Record<string, string>, source = origin) => worker.fetch(new Request(
+    const inspectRooms = (ids: string[], proof: Record<string, string>, source = origin, mode = "inspect") => worker.fetch(new Request(
       new URL(HISTORICAL_PAIR_RETENTION_PATH, origin),
       { method: "POST", headers: { ...proof, origin: source, "content-type": "application/json" },
-        body: JSON.stringify({ mode: "inspect", ids }) },
+        body: JSON.stringify({ mode, ids }) },
     ), configured);
     expect((await inspectRooms([room], {})).status).toBe(403);
     expect((await inspectRooms([room], access, "https://unrelated.example")).status).toBe(403);
@@ -63,6 +63,15 @@ it("allows the configured operator to read and publish a confirmed policy revisi
     const partial = await inspectRooms([room, wrongNamespace], access);
     expect(partial.status).toBe(503);
     expect(await partial.json()).toMatchObject({ counts: { empty: 1, unavailable: 1 } });
+    const diagnosis = await inspectRooms([room], access, origin, "diagnose");
+    expect(diagnosis.status).toBe(200);
+    expect(await diagnosis.json()).toEqual({ mode: "diagnose", counts: {
+      empty: 1, rate: 0, linked: 0, retired: 0, pending: 0, uncertain: 0, busy: 0, eligible: 0, scheduled: 0,
+      unrecognized_storage: 0, unrecognized_session: 0, mismatched_room: 0, unavailable: 0,
+    } });
+    const partialDiagnosis = await inspectRooms([room, wrongNamespace], access, origin, "diagnose");
+    expect(partialDiagnosis.status).toBe(503);
+    expect(await partialDiagnosis.json()).toMatchObject({ mode: "diagnose", counts: { empty: 1, unavailable: 1 } });
     expect((await worker.fetch(new Request(url, { headers: access }), env)).status).toBe(404);
     expect((await worker.fetch(new Request(url), configured)).status).toBe(403);
     expect((await worker.fetch(new Request(url, {

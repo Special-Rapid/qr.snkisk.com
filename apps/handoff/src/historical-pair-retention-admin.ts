@@ -2,8 +2,12 @@ import { originOf, verifiedOperator, type MobileReleaseAdminEnv } from "./mobile
 
 export const HISTORICAL_PAIR_RETENTION_PATH = "/api/admin/historical-pair-retention";
 const historicalPairDisposition = ["empty", "rate", "protected", "unknown", "eligible", "scheduled", "unavailable"] as const;
-export type HistoricalPairDisposition = typeof historicalPairDisposition[number];
-export type HistoricalPairMode = "inspect" | "schedule";
+const historicalPairDiagnosis = [
+  "empty", "rate", "linked", "retired", "pending", "uncertain", "busy", "eligible", "scheduled",
+  "unrecognized_storage", "unrecognized_session", "mismatched_room", "unavailable",
+] as const;
+export type HistoricalPairDisposition = typeof historicalPairDisposition[number] | typeof historicalPairDiagnosis[number];
+export type HistoricalPairMode = "inspect" | "schedule" | "diagnose";
 
 const maxBatchSize = 16;
 const objectIdPattern = /^[a-f0-9]{64}$/;
@@ -28,17 +32,18 @@ export async function handleHistoricalPairRetention(
   if (bounded instanceof Response) return bounded;
   const input = await bounded.json<unknown>().catch(() => null);
   if (!input || typeof input !== "object" || !("mode" in input) || !("ids" in input)
-    || (input.mode !== "inspect" && input.mode !== "schedule")
+    || (input.mode !== "inspect" && input.mode !== "schedule" && input.mode !== "diagnose")
     || !Array.isArray(input.ids) || !input.ids.length || input.ids.length > maxBatchSize
     || !input.ids.every((id): id is string => typeof id === "string" && objectIdPattern.test(id))
     || new Set(input.ids).size !== input.ids.length) return json({ error: "invalid_request" }, 400);
 
   const { mode, ids } = input;
   const outcomes = await Promise.allSettled(ids.map(async id => inspectRoom(id, mode)));
-  const counts = Object.fromEntries(historicalPairDisposition.map(disposition => [disposition, 0]));
+  const categories = mode === "diagnose" ? historicalPairDiagnosis : historicalPairDisposition;
+  const counts = Object.fromEntries(categories.map(disposition => [disposition, 0]));
   for (const outcome of outcomes) {
     const disposition = outcome.status === "fulfilled" ? outcome.value : "unavailable";
-    counts[disposition] += 1;
+    counts[Object.hasOwn(counts, disposition) ? disposition : "unavailable"] += 1;
   }
   return json({ mode, counts }, counts.unavailable > 0 ? 503 : 200);
 }
