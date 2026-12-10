@@ -5,7 +5,7 @@ const historicalPairDisposition = ["empty", "rate", "protected", "unknown", "eli
 const historicalPairDiagnosis = [
   "empty", "rate", "linked", "retired", "pending", "uncertain", "busy", "eligible", "scheduled",
   "active_inconsistent", "expired_events", "live_events", "referenced_events", "session_with_events",
-  "expired_unlinked_session", "session_with_expired_events", "expired_claimed",
+  "expired_unlinked_session", "session_with_expired_events", "expired_claimed", "expired_abandoned_claim",
   "interrupted_confirmation", "interrupted_revocation", "terminal_without_reference",
   "unrecognized_storage", "unrecognized_session", "mismatched_room", "unavailable",
 ] as const;
@@ -14,7 +14,7 @@ const eventCleanupDisposition = [
 ] as const;
 export type HistoricalPairDisposition = typeof historicalPairDisposition[number] | typeof historicalPairDiagnosis[number]
   | typeof eventCleanupDisposition[number];
-export type HistoricalPairMode = "inspect" | "schedule" | "diagnose" | "cleanup-events" | "cleanup-unlinked";
+export type HistoricalPairMode = "inspect" | "schedule" | "diagnose" | "cleanup-events" | "cleanup-unlinked" | "cleanup-expired-claim";
 
 const maxBatchSize = 16;
 const objectIdPattern = /^[a-f0-9]{64}$/;
@@ -40,7 +40,7 @@ export async function handleHistoricalPairRetention(
   const input = await bounded.json<unknown>().catch(() => null);
   if (!input || typeof input !== "object" || !("mode" in input) || !("ids" in input)
     || (input.mode !== "inspect" && input.mode !== "schedule" && input.mode !== "diagnose"
-      && input.mode !== "cleanup-events" && input.mode !== "cleanup-unlinked")
+      && input.mode !== "cleanup-events" && input.mode !== "cleanup-unlinked" && input.mode !== "cleanup-expired-claim")
     || !Array.isArray(input.ids) || !input.ids.length || input.ids.length > maxBatchSize
     || !input.ids.every((id): id is string => typeof id === "string" && objectIdPattern.test(id))
     || new Set(input.ids).size !== input.ids.length) return json({ error: "invalid_request" }, 400);
@@ -48,7 +48,7 @@ export async function handleHistoricalPairRetention(
   const { mode, ids } = input;
   const outcomes = await Promise.allSettled(ids.map(async id => inspectRoom(id, mode)));
   const categories = mode === "diagnose" ? historicalPairDiagnosis
-    : mode === "cleanup-events" || mode === "cleanup-unlinked" ? eventCleanupDisposition : historicalPairDisposition;
+    : mode.startsWith("cleanup-") ? eventCleanupDisposition : historicalPairDisposition;
   const counts = Object.fromEntries(categories.map(disposition => [disposition, 0]));
   for (const outcome of outcomes) {
     const disposition = outcome.status === "fulfilled" ? outcome.value : "unavailable";

@@ -331,7 +331,9 @@ export class PairingRoom extends DurableObject<Env> {
   async inspectHistoricalRetention(mode: HistoricalPairMode): Promise<HistoricalPairDisposition> {
     if (mode === "diagnose") return this.diagnoseHistoricalRetention();
     if (mode === "cleanup-events") return this.cleanupHistoricalEvents();
-    if (mode === "cleanup-unlinked") return this.cleanupUnlinkedHistoricalSession();
+    if (mode === "cleanup-unlinked" || mode === "cleanup-expired-claim") {
+      return this.cleanupHistoricalSession(mode === "cleanup-expired-claim");
+    }
     const records = await this.ctx.storage.list({ limit: 2 });
     if (records.size === 0) return "empty";
     if (records.size === 1 && Array.isArray(records.get(this.attemptsKey))) return "rate";
@@ -386,6 +388,7 @@ export class PairingRoom extends DurableObject<Env> {
             WHERE singleton = 1 AND legacy_claims_closed = 1 AND legacy_drained_at > 0)
             AS ready,
         EXISTS (SELECT 1 FROM pairings WHERE id = ?1 AND revoked_at IS NULL) AS active,
+        EXISTS (SELECT 1 FROM receivers WHERE id = ?3) AS mobile_registered,
         (SELECT CASE
           WHEN p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL THEN 'linked'
           WHEN p.revoked_at IS NOT NULL AND w.revoked_at IS NOT NULL THEN 'retired'
@@ -394,7 +397,7 @@ export class PairingRoom extends DurableObject<Env> {
           JOIN receivers m ON m.id = p.mobile_receiver_id AND m.kind = 'mobile' AND m.token_hash = ?5
           WHERE p.id = ?1 AND p.web_receiver_id = ?2 AND p.mobile_receiver_id = ?3) AS settled
     `).bind(session.code, session.web.id, mobileId, webHash, mobileHash)
-      .first<{ retained: number; ready: number; active: number; settled: "linked" | "retired" | null }>();
+      .first<{ retained: number; ready: number; active: number; mobile_registered: number; settled: "linked" | "retired" | null }>();
   }
 
   private async diagnoseHistoricalRetention(): Promise<HistoricalPairDisposition> {
@@ -442,7 +445,10 @@ export class PairingRoom extends DurableObject<Env> {
     if (state.active) return "active_inconsistent";
     if (!state.retained && session.status === "revoked" && session.revokePersisted === true) return "terminal_without_reference";
     if (!state.retained && session.mobile && (session.status === "pending" || session.status === "expired")
-      && Number.isSafeInteger(session.expiresAt) && session.expiresAt <= Date.now()) return "expired_claimed";
+      && Number.isSafeInteger(session.expiresAt) && session.expiresAt <= Date.now()) {
+      return !state.mobile_registered && alarm === null && this.expiredHistoricalClaim(records, Date.now())
+        ? "expired_abandoned_claim" : "expired_claimed";
+    }
     if (state.retained || session.mobile || session.status === "paired" || session.status === "revoked") return "uncertain";
     if (records.size !== 1) {
       if (this.unlinkedHistoricalSession(records, Date.now()) && alarm === null) return "expired_unlinked_session";
@@ -534,28 +540,47 @@ export class PairingRoom extends DurableObject<Env> {
     return session;
   }
 
-  private async cleanupUnlinkedHistoricalSession(): Promise<HistoricalPairDisposition> {
+  private expiredHistoricalClaim(records: Map<string, unknown>, now: number): PairSession | null {
+    const session = records.get(this.sessionKey) as PairSession | undefined;
+    if (!session?.mobile || session.mobile.id === session.web?.id || !this.isHistoricalReceiver(session.mobile)
+      || session.mobile.confirmed !== false || records.size !== (records.has(this.eventsKey) ? 2 : 1)) return null;
+    const events = records.get(this.eventsKey);
+    if (records.has(this.eventsKey) && (!Array.isArray(events) || events.length !== 0)) return null;
+    const { mobile: _mobile, ...unclaimed } = session;
+    // The unclaimed shape excludes all confirmation/revocation work markers.
+    if (typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
+      || !this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${session.code}`))
+      || !this.hasKnownHistoricalShape(unclaimed) || this.historicalRetentionDeadline(unclaimed, now) === null
+      || session.expiresAt + EXPIRED_PAIR_RETENTION_MS > now) return null;
+    return session;
+  }
+
+  private async cleanupHistoricalSession(claimed: boolean): Promise<HistoricalPairDisposition> {
+    const findSession = (records: Map<string, unknown>) => claimed
+      ? this.expiredHistoricalClaim(records, Date.now()) : this.unlinkedHistoricalSession(records, Date.now());
     if (this.env.PAIR_ADMISSION_PROTOTYPE !== "true") return "unavailable";
     const previous = await this.ctx.storage.list({ limit: 3 });
     if (!previous.size) return "empty";
-    const session = this.unlinkedHistoricalSession(previous, Date.now());
+    const session = findSession(previous);
     if (!session) return "protected";
     const [gate, references] = await Promise.all([
       this.readHistoricalEventReferences(),
       this.readHistoricalRoomReferences(session),
     ]);
     if (!gate?.ready || !references) return "unavailable";
-    if (gate.retained || references.retained) return "protected";
+    if (gate.retained || references.retained || (claimed && references.mobile_registered)) return "protected";
 
     return this.ctx.storage.transaction(async transaction => {
       if (!this.historicalRoomIsIdle() || await transaction.getAlarm() !== null) return "busy";
       const records = await transaction.list({ limit: 3 });
       if (!records.size) return "empty";
-      const current = this.unlinkedHistoricalSession(records, Date.now());
+      const current = findSession(records);
       if (!current || current.code !== session.code || current.expiresAt !== session.expiresAt
         || current.status !== session.status || current.phrase !== session.phrase
         || current.web.id !== session.web.id || current.web.tokenHash !== session.web.tokenHash
-        || current.web.label !== session.web.label) return "protected";
+        || current.web.label !== session.web.label
+        || current.mobile?.id !== session.mobile?.id || current.mobile?.tokenHash !== session.mobile?.tokenHash
+        || current.mobile?.label !== session.mobile?.label) return "protected";
       if (!this.historicalRoomIsIdle()) return "busy";
       await transaction.delete([this.sessionKey, this.eventsKey]);
       return "cleared";
@@ -567,12 +592,15 @@ export class PairingRoom extends DurableObject<Env> {
       && this.ctx.getWebSockets().every(socket => socket.readyState === WebSocket.CLOSED);
   }
 
+  private isHistoricalReceiver(receiver: SessionReceiver | undefined): receiver is SessionReceiver {
+    return Boolean(receiver && typeof receiver.id === "string" && receiver.id
+      && typeof receiver.tokenHash === "string" && /^[a-f0-9]{64}$/.test(receiver.tokenHash)
+      && typeof receiver.label === "string" && Object.keys(receiver).every(key => historicalWebFields.has(key)));
+  }
+
   private hasKnownHistoricalShape(session: PairSession): boolean {
-    return typeof session.phrase === "string" && typeof session.web?.id === "string" && Boolean(session.web.id)
-      && typeof session.web.tokenHash === "string" && /^[a-f0-9]{64}$/.test(session.web.tokenHash)
-      && typeof session.web.label === "string"
-      && Object.keys(session).every(key => historicalSessionFields.has(key))
-      && Object.keys(session.web).every(key => historicalWebFields.has(key));
+    return typeof session.phrase === "string" && this.isHistoricalReceiver(session.web)
+      && Object.keys(session).every(key => historicalSessionFields.has(key));
   }
 
   private hasConfirmedHistoricalLink(session: PairSession): boolean {
