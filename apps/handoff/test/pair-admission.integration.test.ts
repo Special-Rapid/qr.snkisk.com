@@ -1,4 +1,4 @@
-import { createScheduledController, env, runInDurableObject, SELF } from 'cloudflare:test';
+import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import receiversMigration from '../migrations/0001_receivers_and_pairs.sql?raw';
 import channelsMigration from '../migrations/0002_delivery_channels.sql?raw';
@@ -123,8 +123,90 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       env.DB.prepare('INSERT INTO pair_admission_proofs (id) VALUES (1), (2), (3), (4), (5)'),
       env.DB.prepare('UPDATE pair_admission_state SET enabled=0, epoch=epoch+1 WHERE singleton=1'),
       env.DB.prepare('UPDATE pair_invitation_policy SET required=0 WHERE singleton=1'),
+      env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_claims_closed=0, legacy_drained_at=0 WHERE singleton=1'),
       env.DB.prepare('UPDATE pair_invitation_slots SET digest=NULL, operation_id=NULL, expires_at=NULL'),
     ]);
+  });
+
+  it('restores a missing alarm only for the exact eligible historical pairing', async () => {
+    const expiry = Date.now() - 10_000;
+    const retainedUntil = expiry + 24 * 60 * 60_000;
+    const tokenHash = await hashToken('historical-fixture');
+    const fixtureSession = (code: string) => ({
+      code, status: 'expired', expiresAt: expiry, phrase: 'Fixture',
+      web: { id: `web-${code}`, tokenHash, confirmed: false, label: 'Test PC' },
+    });
+    const historical = env.PAIR_DO.getByName('pair:AB2CDE3F');
+    const conflicting = env.PAIR_DO.getByName('pair:CD3FGH4J');
+    const unknown = env.PAIR_DO.getByName('pair:GH4JKL5M');
+    const paired = env.PAIR_DO.getByName('pair:JP6QRT7V');
+    const due = env.PAIR_DO.getByName('pair:MX6RTB2P');
+    const rate = env.PAIR_DO.getByName('rate:retention-fixture');
+    await runInDurableObject(historical, async (_, ctx) => {
+      await ctx.storage.put('pair-session', fixtureSession('AB2CDE3F'));
+    });
+    await runInDurableObject(conflicting, async (_, ctx) => {
+      await ctx.storage.put('pair-session', fixtureSession('CD3FGH4J'));
+    });
+    await runInDurableObject(unknown, async (_, ctx) => {
+      await ctx.storage.put('pair-session', { ...fixtureSession('GH4JKL5M'), unrecognized: true });
+    });
+    const pairedSession = { ...fixtureSession('JP6QRT7V'), status: 'paired' };
+    await runInDurableObject(paired, async (_, ctx) => {
+      await ctx.storage.put('pair-session', pairedSession);
+      const socket = new WebSocketPair();
+      ctx.acceptWebSocket(socket[1], ['web']);
+    });
+    await runInDurableObject(due, async (_, ctx) => {
+      await ctx.storage.put('pair-session', {
+        ...fixtureSession('MX6RTB2P'), expiresAt: expiry - 25 * 60 * 60_000,
+      });
+    });
+    await runInDurableObject(rate, async (_, ctx) => {
+      await ctx.storage.put('attempts', [Date.now()]);
+    });
+    await env.DB.prepare("INSERT INTO receivers (id, kind, token_hash, label, created_at) VALUES (?, 'web', ?, 'PC', ?)").bind(
+      'web-CD3FGH4J', tokenHash, expiry,
+    ).run();
+
+    await expect(historical.inspectHistoricalRetention('inspect')).resolves.toBe('eligible');
+    await expect(historical.inspectHistoricalRetention('schedule')).resolves.toBe('unavailable');
+    await runInDurableObject(historical, async (_, ctx) => {
+      expect(await ctx.storage.getAlarm()).toBeNull();
+    });
+    await env.DB.batch([
+      env.DB.prepare('UPDATE pair_admission_state SET enabled=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE pair_invitation_policy SET required=1 WHERE singleton=1'),
+      env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_claims_closed=1 WHERE singleton=1'),
+    ]);
+    await expect(historical.inspectHistoricalRetention('schedule')).resolves.toBe('unavailable');
+    await env.DB.prepare('UPDATE mobile_enrollment_retention SET legacy_drained_at=? WHERE singleton=1').bind(Date.now()).run();
+    await expect(conflicting.inspectHistoricalRetention('schedule')).resolves.toBe('protected');
+    await expect(unknown.inspectHistoricalRetention('schedule')).resolves.toBe('unknown');
+    await expect(rate.inspectHistoricalRetention('schedule')).resolves.toBe('rate');
+    await expect(paired.inspectHistoricalRetention('schedule')).resolves.toBe('protected');
+    await expect(due.inspectHistoricalRetention('schedule')).resolves.toBe('scheduled');
+    await runDurableObjectAlarm(due);
+    await expect(due.inspectHistoricalRetention('inspect')).resolves.toBe('empty');
+    await expect(historical.inspectHistoricalRetention('schedule')).resolves.toBe('scheduled');
+    await expect(historical.inspectHistoricalRetention('schedule')).resolves.toBe('scheduled');
+    await runInDurableObject(historical, async (_, ctx) => {
+      expect(await ctx.storage.getAlarm()).toBe(retainedUntil);
+      expect(await ctx.storage.get('pair-session')).toEqual(fixtureSession('AB2CDE3F'));
+    });
+    for (const room of [conflicting, unknown, rate]) {
+      await runInDurableObject(room, async (_, ctx) => {
+        expect(await ctx.storage.getAlarm()).toBeNull();
+      });
+    }
+    await runInDurableObject(paired, async (_, ctx) => {
+      expect(await ctx.storage.get('pair-session')).toEqual(pairedSession);
+      expect(await ctx.storage.getAlarm()).toBeNull();
+      const sockets = ctx.getWebSockets('web');
+      expect(sockets).toHaveLength(1);
+      expect(sockets[0].readyState).toBe(WebSocket.OPEN);
+      sockets[0].close();
+    });
   });
 
   it('requires an invitation and consumes it with exactly one committed reservation', async () => {

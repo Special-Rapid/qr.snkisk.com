@@ -8,6 +8,7 @@ import invitationsMigration from "../migrations/0010_pair_invitations.sql?raw";
 import worker from "../src/index";
 import { MOBILE_RELEASE_ADMIN_PATH } from "../src/mobile-release-admin";
 import { PAIR_INVITATION_ADMIN_PATH } from "../src/pair-invitation-admin";
+import { HISTORICAL_PAIR_RETENTION_PATH } from "../src/historical-pair-retention-admin";
 
 it("allows the configured operator to read and publish a confirmed policy revision", async () => {
   const origin = "https://release-admin.example";
@@ -39,6 +40,29 @@ it("allows the configured operator to read and publish a confirmed policy revisi
       .sign(privateKey);
     const token = await sign(operator, audience);
     const access = { "cf-access-jwt-assertion": token };
+    const room = env.PAIR_DO.idFromName("rate:empty-retention-admin-fixture").toString();
+    const inspectRooms = (ids: string[], proof: Record<string, string>, source = origin) => worker.fetch(new Request(
+      new URL(HISTORICAL_PAIR_RETENTION_PATH, origin),
+      { method: "POST", headers: { ...proof, origin: source, "content-type": "application/json" },
+        body: JSON.stringify({ mode: "inspect", ids }) },
+    ), configured);
+    expect((await inspectRooms([room], {})).status).toBe(403);
+    expect((await inspectRooms([room], access, "https://unrelated.example")).status).toBe(403);
+    expect((await inspectRooms([room, room], access)).status).toBe(400);
+    const noBody = await worker.fetch(new Request(new URL(HISTORICAL_PAIR_RETENTION_PATH, origin), {
+      method: "POST", headers: { ...access, origin, "content-type": "application/json" },
+    }), configured);
+    expect(noBody.status).toBe(400);
+    const inspected = await inspectRooms([room], access);
+    expect(inspected.status).toBe(200);
+    expect(inspected.headers.get("cache-control")).toBe("no-store");
+    expect(await inspected.json()).toEqual({ mode: "inspect", counts: {
+      empty: 1, rate: 0, protected: 0, unknown: 0, eligible: 0, scheduled: 0, unavailable: 0,
+    } });
+    const wrongNamespace = "a".repeat(64);
+    const partial = await inspectRooms([room, wrongNamespace], access);
+    expect(partial.status).toBe(503);
+    expect(await partial.json()).toMatchObject({ counts: { empty: 1, unavailable: 1 } });
     expect((await worker.fetch(new Request(url, { headers: access }), env)).status).toBe(404);
     expect((await worker.fetch(new Request(url), configured)).status).toBe(403);
     expect((await worker.fetch(new Request(url, {
