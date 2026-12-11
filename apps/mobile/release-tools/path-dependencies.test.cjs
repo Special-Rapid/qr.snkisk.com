@@ -48,3 +48,39 @@ test('Oclif can distinguish supported plugin names with its installed matcher', 
   const names = ['@expo/plugin-fixture', '@expo/config', '@oclif/plugin-help'];
   assert.deepEqual(names.filter((name) => minimatch(name, '@expo/plugin-*')), ['@expo/plugin-fixture']);
 });
+
+test('EAS project configuration retains template settings', async (t) => {
+  const { generateAppConfigAsync } = requireFromEas('./build/commandUtils/new/projectFiles.js');
+  const project = await mkdtemp(join(tmpdir(), 'qr-release-expo-config-'));
+  t.after(() => rm(project, { recursive: true, force: true }));
+  const file = join(project, 'app.json');
+  await writeFile(file, JSON.stringify({ expo: { ios: { supportsTablet: true }, plugins: ['expo-router'] } }));
+
+  const projectId = '00000000-0000-4000-8000-000000000001';
+  await generateAppConfigAsync(project, {
+    id: projectId,
+    name: 'Fixture',
+    slug: 'local-check',
+    ownerAccount: { name: 'fixture' },
+  });
+
+  const { expo } = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(expo.ios, { supportsTablet: true, bundleIdentifier: 'com.fixture.localcheck' });
+  assert.deepEqual(expo.plugins, ['expo-router']);
+  assert.equal(expo.extra.eas.projectId, projectId);
+  assert.equal(expo.updates.url, `https://u.expo.dev/${projectId}`);
+});
+
+test('EAS fingerprint reports removed and added lines', (t) => {
+  const log = requireFromEas('./build/log.js').default;
+  const output = t.mock.method(log, 'log', () => {});
+  const { abridgedDiff } = requireFromEas('./build/fingerprint/diff.js');
+
+  abridgedDiff('Retained\nBefore\n', 'Retained\nAfter\n');
+
+  assert.equal(output.mock.callCount(), 1);
+  const [message] = output.mock.calls[0].arguments;
+  assert.match(message, /Retained/);
+  assert.match(message, /Before/);
+  assert.match(message, /After/);
+});
