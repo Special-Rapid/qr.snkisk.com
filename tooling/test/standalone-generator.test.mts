@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +13,9 @@ const originalRoot = path.resolve(import.meta.dirname, "../..");
 const pngDirectory = path.dirname(createRequire(path.join(originalRoot, "apps/extension/package.json")).resolve("pngjs/package.json"));
 
 for (const installedPackage of ["extension", "mobile"]) test(`canonical generation works with only ${installedPackage} dependencies installed`, async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "qr-standalone-generator-"));
+  // Node resolves import.meta.url through symlinks, including macOS's /var path.
+  const temporaryDirectory = await realpath(os.tmpdir());
+  const root = await mkdtemp(path.join(temporaryDirectory, "qr-standalone-generator-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(path.join(root, "tooling"));
   await mkdir(path.join(root, "assets/brand"), { recursive: true });

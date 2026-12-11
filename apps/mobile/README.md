@@ -14,11 +14,14 @@ Expo Goで表示されたQRコードを読み取ると、iOS／Androidの実機�
 
 ## EASビルド
 
-`eas.json` にdevelopment／preview／productionプロファイルを用意しています。Expoへログイン後、次のコマンドでビルドできます。
+Install the locked EAS CLI from `apps/mobile` before signing in to Expo. Use the local binary for the release commands.
 
 ```sh
-npx eas-cli@latest build --platform ios --profile production
-npx eas-cli@latest build --platform android --profile production
+npm --prefix release-tools ci --include=dev
+./release-tools/node_modules/.bin/eas --version
+./release-tools/node_modules/.bin/eas login
+./release-tools/node_modules/.bin/eas build --platform ios --profile production
+./release-tools/node_modules/.bin/eas build --platform android --profile production
 ```
 
 初回のEASプロジェクト初期化、Apple Developer・Google Play Consoleの資格情報、ストア提出情報はユーザー所有のアカウントで設定してください。
@@ -42,6 +45,6 @@ Expo GitHub Appをこのrepositoryへ接続し、base directoryを`apps/mobile`�
 
 ## 依存セキュリティ互換patch
 
-SDK57のExpo Routerと`query-string@7.1.3`を維持し、`decode-uri-component@0.5.0`のESM defaultを同期CJSから利用する。正常なpercent encodingは長さを制限せずnative decoderで処理する。不正encodingの復旧はplusを空白へ変換した後、component全体をupstreamへ渡し、65,536文字を超える不正componentは`URIError`で拒否する。これはquery値およびfragment単位の契約で、Router全体の入力長制限ではない。
+SDK57のExpo Routerと`query-string@7.1.3`を維持し、`decode-uri-component@0.5.1`のESM defaultを同期CJSから利用する。正常なpercent encodingは長さを制限せずnative decoderで処理する。不正encodingの復旧はplusを空白へ変換した後、component全体をupstreamへ渡し、65,536文字を超える不正componentは`URIError`で拒否する。これはquery値およびfragment単位の契約で、Router全体の入力長制限ではない。
 
-`node-forge@1.4.0`のRSA DigestAlgorithm厳格化、`braces@3.0.3`のcontainer深度128制限も、[hash固定patch](scripts/security-patches/README.md)で適用する。`npm ci`のpostinstallと回帰テストが必要。公式修正版がない2件のversion警告は残り、runtime修正を警告解消と混同しない。Android実機・Store配布の検証は含まない。
+`node-forge@1.4.4` includes upstream RSA DigestInfo validation; the former 1.4.0 backport is no longer applied. The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.

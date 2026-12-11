@@ -6,7 +6,11 @@ This project combines a camera-free Chrome extension for scanning QR codes with 
 
 ## Features
 
+<a id="できること"></a>
+
 ### Chrome extension
+
+<a id="chrome拡張"></a>
 
 - Scan QR codes in the visible area of the current tab by opening the popup.
 - Scan QR codes from PNG, JPEG, WebP, and GIF images.
@@ -15,13 +19,17 @@ This project combines a camera-free Chrome extension for scanning QR codes with 
 
 ### Mobile-to-PC handoff
 
+<a id="モバイルとpcの連携"></a>
+
 - Detect QR codes, barcodes, and printed URLs on iOS and Android.
 - Select one result when multiple candidates are found and explicitly send it to a paired PC.
-- Receive results in the PC's Web inbox or an optional Chrome extension connector.
+- Receive results in the PC's Web inbox. The optional Chrome connector requires an approved extension and an enabled Worker setting. The production configuration in this repository keeps the connector disabled before the official extension release.
 - Review the content and destination host before opening a URL in the Web inbox. Non-URL values can only be copied.
 - Clicking a Chrome connector notification directly opens only a validated HTTP(S) URL; other values open the Web inbox.
 
 ## Project structure
+
+<a id="プロジェクト構成"></a>
 
 | Path | Contents |
 | --- | --- |
@@ -32,6 +40,8 @@ This project combines a camera-free Chrome extension for scanning QR codes with 
 
 ## Try the Chrome extension locally
 
+<a id="chrome拡張をローカルで試す"></a>
+
 ```sh
 npm install
 npm run check:extension
@@ -41,12 +51,16 @@ Open `chrome://extensions` in Chrome, enable Developer mode, select **Load unpac
 
 ## Security and privacy
 
+<a id="セキュリティとプライバシー"></a>
+
 - The Chrome extension analyzes page and image data locally after a user action. It does not send or store image data externally.
 - Values sent from mobile to PC are delivered only to an explicitly paired destination. Pairings can be reviewed in each interface and revoked at any time.
 - The Web inbox does not automatically open links. Only HTTP(S) URLs are shown as links and opened after confirmation and an explicit action.
 - Chrome extension notifications do not include the scanned text or full URL. Clicking a notification directly opens only a validated HTTP(S) URL from a paired event.
 
 ## Development
+
+<a id="開発"></a>
 
 See each component's README for details.
 
@@ -55,9 +69,13 @@ See each component's README for details.
 
 ## Brand assets
 
+<a id="ブランド画像"></a>
+
 `assets/brand/qr-scan-icon.svg` is the source of truth for brand generation. Required Chrome extension and native icons are generated locally and bundled. The Web inbox serves its favicon and logo as the same generated 128px PNG from `images.snkisk.com`, so no copies are generated in the handoff public directory. When updating the brand, publish the new PNG first, then update the favicon/logo URLs and brand contract tests together.
 
 ## CI and distribution builds
+
+<a id="ci-と配布ビルド"></a>
 
 GitHub Actions `Verify` runs `npm run check` for pull requests and pushes to `main` when app, tooling, lockfile, or relevant workflow files change, and also supports manual runs. Changes only to `docs/` do not trigger it. A newer commit on the same PR or branch cancels the older verification run.
 
@@ -67,6 +85,8 @@ iOS and Android distribution binaries are not built on every push. Connect this 
 - `eas-build-ios:preview` — iOS internal preview
 - `eas-build-all:preview` — Internal preview for both platforms
 
+Before using the iOS or combined preview label, complete a successful EAS build for each requested platform and configure `preview.ios.image`. See [Mobile preview setup](apps/mobile/README.md).
+
 Production builds and store submissions run only for release candidates with a SemVer version tag, through the EAS dashboard or an explicit EAS workflow. Ordinary pushes to `main` do not trigger production mobile builds.
 
 ## License
@@ -74,6 +94,8 @@ Production builds and store submissions run only for release candidates with a S
 Owner-authored code is licensed under the [MIT License](LICENSE). Third-party code and dependencies retain their respective copyright notices and license terms.
 
 ### Build images and Git
+
+<a id="ビルド用画像とgit"></a>
 
 The editable `assets/brand/qr-scan-icon.svg`, editable Icon Composer SVGs, and inline SVGs are versioned as source. Copies of PNGs, derived SVGs, and generated Android vector XML are not stored in Git; they are generated or restored to the existing paths before a build. Final extension and native packages still bundle their images and do not fetch them from a CDN at app startup. The iOS project's Icon Composer definitions and the definitions in Expo configuration remain unchanged by this asset migration.
 
@@ -101,6 +123,8 @@ Preparation is wired into root CI; mobile npm postinstall before EAS prebuild; s
 See [tooling/README.md](tooling/README.md) for the TypeScript editing sources and generated MJS used for image generation and native asset preparation.
 
 ## Type checking, generated files, and configuration exceptions
+
+<a id="型移行の配布形式と設定例外"></a>
 
 Owner-authored source, development scripts, and existing tests are covered by type checking. Four files from the [Web editing sources](apps/handoff/web/README.md) and three from the [tooling editing sources](tooling/README.md) generate the required tracked JavaScript artifacts. Regenerate them through each folder's build instead of editing them directly. Chrome distribution bundles are generated in the existing ignored `dist/` directory.
 

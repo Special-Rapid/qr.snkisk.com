@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit && tsc --project tsconfig.web.json --noEmit && tsc --project tsconfig.worker.json --noEmit",
     "build:web": "tsc --project tsconfig.web.json && tsc --project tsconfig.worker.json",
     "pretest": "npm run build:web",
-    "check": "npm run typecheck && npm run test",
+    "check": "npm run typecheck && npm run test && vitest run --mode creation-pause --testNamePattern=pair.creation.maintenance && vitest run --mode pair-admission test/pair-admission.integration.test.ts && vitest run --mode pair-collection test/pair-collection.integration.test.ts && vitest run --mode mobile-release test/mobile-release.integration.test.ts",
     "vapid:generate": "web-push generate-vapid-keys",
     "db:migrate:production": "wrangler d1 migrations apply DB --remote",
     "deploy:production": "npm run build:web && npm run db:migrate:production && wrangler deploy"
@@ -23,11 +23,16 @@
     "wrangler": "^4.125.0"
   },
   "dependencies": {
+    "jose": "6.2.10",
     "web-push": "^3.6.7"
   },
   "overrides": {
     "miniflare@5.20261006.1-alpha": {
-      "undici": "7.30.1"
+      "undici": "7.30.1",
+      "ws": "8.23.1"
+    },
+    "@cloudflare/vitest-plugin": {
+      "zod@4.6.5": "4.6.6"
     }
   },
   "license": "MIT"

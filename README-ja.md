@@ -17,7 +17,7 @@ QRコードをカメラなしで読み取るChrome拡張と、スマホで読ん
 
 - iOS／AndroidでQRコード・バーコード・印刷されたURLを検出
 - 複数候補では送信する1件を選択し、ペアリング済みPCへ明示的に渡す
-- PCのWeb受信箱または任意のChrome拡張コネクタで受信
+- PCのWeb受信箱で受信。Chrome拡張コネクタを使うには承認済みの拡張とWorker側での有効化が必要。このリポジトリの本番設定では、拡張が正式配布されるまでコネクタを無効にする
 - Web受信箱では内容と送信先ホストを確認してからURLを開く。非URL値はコピーのみ
 - Chrome拡張コネクタの通知クリックでは、検証済みのHTTP(S) URLだけを直接開き、それ以外はWeb受信箱を開く
 
@@ -67,9 +67,13 @@ iOS/Androidの配布バイナリは、pushごとには作りません。Expo Git
 - `eas-build-ios:preview` — iOS internal preview
 - `eas-build-all:preview` — 両platformのinternal preview
 
+iOS単体または両platformのpreviewラベルを使う前に、対象platformごとにEAS buildを成功させ、`preview.ios.image`を設定してください。[モバイルのpreview設定](apps/mobile/README.md)を参照してください。
+
 production build / store submitは、SemVerのversion tagを作成したrelease candidateだけで、EAS dashboardまたは明示的なEAS workflowから実行します。通常の`main` pushをproduction buildのトリガーにはしません。
 
 ## ライセンス
+
+<a id="license"></a>
 
 本人所有コードには[MIT License](LICENSE)を適用します。第三者コード・依存packageの著作権表示とライセンスはそれぞれの条件を保持します。
 

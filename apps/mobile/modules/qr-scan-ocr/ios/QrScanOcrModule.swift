@@ -1,20 +1,55 @@
 import ExpoModulesCore
-import ImageIO
-import UIKit
+import Foundation
 import Vision
 
-private let sharedImageAppGroup = "group.com.snkisk.qrscan"
-private let sharedImageDirectory = "shared-images"
-private let sharedImageMaximumAge: TimeInterval = 5 * 60
+private let controlScanRequestKey = "qr-scan.control.image-scan-request"
+private let controlScanNotification = Notification.Name("QRScanControlImageScanRequested")
+private let controlScanRequestMaximumAge: TimeInterval = 60
 
 public class QrScanOcrModule: Module {
+  private let sharedImages = SharedImageStorage.appGroupStorage()
+  private let sharedImageCleanupQueue = DispatchQueue(label: "com.snkisk.qrscan.shared-image-cleanup", qos: .utility)
+
+  private func pruneExpiredSharedImages() {
+    guard let sharedImages else { return }
+    sharedImageCleanupQueue.async {
+      sharedImages.pruneExpired()
+    }
+  }
+
+  @objc private func handleControlScanRequest(_ notification: Notification) {
+    sendEvent("onControlScanRequested")
+  }
+
   public func definition() -> ModuleDefinition {
     Name("QrScanOcr")
 
+    Events("onControlScanRequested")
+
+    OnCreate { pruneExpiredSharedImages() }
+    OnAppBecomesActive { pruneExpiredSharedImages() }
+
+    OnStartObserving("onControlScanRequested") {
+      NotificationCenter.default.addObserver(
+        self, selector: #selector(handleControlScanRequest(_:)), name: controlScanNotification, object: nil
+      )
+    }
+
+    OnStopObserving("onControlScanRequested") {
+      NotificationCenter.default.removeObserver(self, name: controlScanNotification, object: nil)
+    }
+
+    AsyncFunction("takeControlScanRequest") { () -> Double? in
+      let defaults = UserDefaults.standard
+      guard let requestedAt = defaults.object(forKey: controlScanRequestKey) as? Date else { return nil }
+      defaults.removeObject(forKey: controlScanRequestKey)
+      let age = Date().timeIntervalSince(requestedAt)
+      guard age >= 0 && age < controlScanRequestMaximumAge else { return nil }
+      return requestedAt.addingTimeInterval(controlScanRequestMaximumAge).timeIntervalSince1970 * 1_000
+    }.runOnQueue(.main)
+
     AsyncFunction("recognizeUrlText") { (uri: String) -> [String: Any] in
-      guard let url = URL(string: uri), url.isFileURL,
-            let image = UIImage(contentsOfFile: url.path),
-            let cgImage = image.cgImage else {
+      guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
         throw Exception(name: "OCR_IMAGE_UNAVAILABLE", description: "The captured image could not be read on this device.")
       }
 
@@ -23,13 +58,11 @@ public class QrScanOcrModule: Module {
       request.usesLanguageCorrection = false
       request.recognitionLanguages = ["en_US"]
 
-      let orientation = visionOrientation(from: image.imageOrientation)
-      let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
       try handler.perform([request])
 
-      let isQuarterTurn = orientation == .left || orientation == .leftMirrored || orientation == .right || orientation == .rightMirrored
-      let width = CGFloat(isQuarterTurn ? cgImage.height : cgImage.width)
-      let height = CGFloat(isQuarterTurn ? cgImage.width : cgImage.height)
+      let width = CGFloat(cgImage.width)
+      let height = CGFloat(cgImage.height)
       let blocks: [[String: Any]] = (request.results ?? []).compactMap { observation -> [String: Any]? in
         guard let recognized = observation.topCandidates(1).first else { return nil }
         let box = observation.boundingBox
@@ -49,9 +82,7 @@ public class QrScanOcrModule: Module {
     }
 
     AsyncFunction("recognizeSharedImage") { (uri: String) -> [String: Any] in
-      guard let url = URL(string: uri), url.isFileURL,
-            let image = UIImage(contentsOfFile: url.path),
-            let cgImage = image.cgImage else {
+      guard let url = URL(string: uri), let cgImage = QrScanImageDecoder.decode(from: url) else {
         throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "The shared image could not be read on this device.")
       }
 
@@ -60,13 +91,13 @@ public class QrScanOcrModule: Module {
       textRequest.usesLanguageCorrection = false
       textRequest.recognitionLanguages = ["en_US"]
       let barcodeRequest = VNDetectBarcodesRequest()
-      let orientation = visionOrientation(from: image.imageOrientation)
-      let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
-      try handler.perform([textRequest, barcodeRequest])
+      let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+      // Keep detections from either Vision request if the other request fails.
+      let barcodeRecognition = Result { try handler.perform([barcodeRequest]) }
+      let textRecognition = Result { try handler.perform([textRequest]) }
 
-      let isQuarterTurn = orientation == .left || orientation == .leftMirrored || orientation == .right || orientation == .rightMirrored
-      let width = CGFloat(isQuarterTurn ? cgImage.height : cgImage.width)
-      let height = CGFloat(isQuarterTurn ? cgImage.width : cgImage.height)
+      let width = CGFloat(cgImage.width)
+      let height = CGFloat(cgImage.height)
       let blocks: [[String: Any]] = (textRequest.results ?? []).compactMap { observation -> [String: Any]? in
         guard let recognized = observation.topCandidates(1).first else { return nil }
         let box = observation.boundingBox
@@ -90,64 +121,35 @@ public class QrScanOcrModule: Module {
           ]
         ]
       }
-      return ["blocks": blocks, "barcodes": barcodes, "width": width, "height": height]
+      var result: [String: Any] = ["blocks": blocks, "barcodes": barcodes, "width": width, "height": height]
+      if blocks.isEmpty && barcodes.isEmpty {
+        try barcodeRecognition.get()
+        try textRecognition.get()
+      } else {
+        result["previewUri"] = QrScanImageDecoder.previewDataURI(for: cgImage)
+      }
+      return result
+    }
+
+    AsyncFunction("listPendingSharedImages") { () -> [[String: Any]] in
+      guard let storage = self.sharedImages else {
+        throw Exception(name: "SHARED_IMAGE_UNAVAILABLE", description: "Shared image storage is unavailable.")
+      }
+      return try storage.pendingImages().map {
+        ["token": $0.token, "sharedAt": $0.sharedAt.timeIntervalSince1970 * 1_000]
+      }
     }
 
     AsyncFunction("consumeSharedImage") { (token: String) -> String in
-      guard let url = sharedImageURL(for: token), FileManager.default.fileExists(atPath: url.path) else {
+      guard let storage = self.sharedImages, let url = try? storage.openForPreview(token) else {
         throw Exception(name: "SHARED_IMAGE_EXPIRED", description: "The shared image is unavailable or has expired.")
       }
       return url.absoluteString
     }
 
     AsyncFunction("deleteSharedImage") { (token: String) -> Bool in
-      guard let url = sharedImageURL(for: token) else { return false }
-      do {
-        try FileManager.default.removeItem(at: url)
-        return true
-      } catch {
-        return false
-      }
+      self.sharedImages?.remove(token) ?? false
     }
 
-  }
-}
-
-private func sharedImageURL(for token: String) -> URL? {
-  guard token.range(of: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", options: .regularExpression) != nil,
-        let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: sharedImageAppGroup) else {
-    return nil
-  }
-  let directory = container.appendingPathComponent(sharedImageDirectory, isDirectory: true)
-  cleanupExpiredSharedImages(in: directory)
-  return directory.appendingPathComponent("\(token).image", isDirectory: false)
-}
-
-private func cleanupExpiredSharedImages(in directory: URL) {
-  guard let entries = try? FileManager.default.contentsOfDirectory(
-    at: directory,
-    includingPropertiesForKeys: [.contentModificationDateKey],
-    options: [.skipsHiddenFiles]
-  ) else { return }
-  let cutoff = Date().addingTimeInterval(-sharedImageMaximumAge)
-  for entry in entries {
-    guard let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey]),
-          let modified = values.contentModificationDate,
-          modified < cutoff else { continue }
-    try? FileManager.default.removeItem(at: entry)
-  }
-}
-
-private func visionOrientation(from orientation: UIImage.Orientation) -> CGImagePropertyOrientation {
-  switch orientation {
-  case .up: return .up
-  case .upMirrored: return .upMirrored
-  case .down: return .down
-  case .downMirrored: return .downMirrored
-  case .left: return .left
-  case .leftMirrored: return .leftMirrored
-  case .right: return .right
-  case .rightMirrored: return .rightMirrored
-  @unknown default: return .up
   }
 }
