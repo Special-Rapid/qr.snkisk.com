@@ -1,8 +1,9 @@
 import { router } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Alert, Pressable, ScrollView, Text, TextInput, View } from 'react-native';
-import { claimPair, confirmPair, getMobileDevices, getPairStatus, loadMobileIdentity, mobileDeviceLabel, refreshMobileIdentityLabel, revokePair, type MobileIdentity, type PairedPcDevice, type PairCredential } from '../lib/handoff';
+import { claimPair, confirmPair, getMobileDevices, getPairStatus, loadMobileIdentity, mobileDeviceLabel, refreshMobileIdentityLabel, revokePair, savePairedMobileIdentity, type MobileIdentity, type PairedPcDevice, type PairCredential } from '../lib/handoff';
 import { usePreferences } from '../lib/preferences';
+import { isExpiredPairLookup, isUnavailableMobileIdentity } from '../lib/pair-status';
 import { getStrings, handoffErrorMessage } from '../lib/strings';
 import { createPairStyles, getPalette } from '../lib/theme';
 
@@ -10,6 +11,7 @@ export default function PairScreen() {
   const { resolvedTheme, locale } = usePreferences();
   const t = useMemo(() => getStrings(locale), [locale]);
   const pairingInputStatus = t.pairingInputStatus;
+  const pairingRegistrationUnavailable = t.pairingRegistrationUnavailable;
   const pairRemoteRevoked = t.pairRemoteRevoked;
   const pairCodeExpired = t.pairCodeExpired;
   const pairComplete = t.pairComplete;
@@ -19,6 +21,7 @@ export default function PairScreen() {
   const [identity, setIdentity] = useState<MobileIdentity | null>(null);
   const [identityReady, setIdentityReady] = useState(false);
   const [identityError, setIdentityError] = useState(false);
+  const [identityCheck, setIdentityCheck] = useState(0);
   const [devices, setDevices] = useState<PairedPcDevice[]>([]);
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -31,41 +34,75 @@ export default function PairScreen() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     void (async () => {
+      let storedIdentity: MobileIdentity | null = null;
       try {
-        const storedIdentity = await loadMobileIdentity();
-        const currentIdentity = storedIdentity ? await refreshMobileIdentityLabel(storedIdentity).catch(() => storedIdentity) : null;
-        setIdentity(currentIdentity);
-        await refreshDevices(currentIdentity);
-      } catch {
-        setIdentityError(true);
-        setMessage(pairingInputStatus);
+        storedIdentity = await loadMobileIdentity();
+        if (!storedIdentity) {
+          if (!active) return;
+          setIdentity(null);
+          setDevices([]);
+          setIdentityError(false);
+          return;
+        }
+
+        const current = await getMobileDevices(storedIdentity);
+        if (!active) return;
+        setIdentity(storedIdentity);
+        setDevices(current.devices);
+        setIdentityError(false);
+        const updated = await refreshMobileIdentityLabel(storedIdentity).catch(() => storedIdentity);
+        if (active) setIdentity(updated);
+      } catch (error) {
+        if (!active) return;
+        if (storedIdentity && isUnavailableMobileIdentity(error)) {
+          setIdentity(null);
+          setDevices([]);
+          setIdentityError(false);
+          setMessage(pairingRegistrationUnavailable);
+        } else {
+          setIdentityError(true);
+          setMessage(pairingInputStatus);
+        }
+      } finally {
+        if (active) setIdentityReady(true);
       }
-      finally { setIdentityReady(true); }
     })();
-  }, [refreshDevices, pairingInputStatus]);
+    return () => { active = false; };
+  }, [identityCheck, pairingInputStatus, pairingRegistrationUnavailable]);
 
   useEffect(() => {
-    if (!pair || pair.status === 'paired') return;
+    if (!pair || pair.status === 'paired' || busy) return;
+    let active = true;
+    let polling = false;
     const timer = setInterval(async () => {
+      if (polling) return;
+      polling = true;
       try {
         const current = await getPairStatus(pair);
+        if (!active) return;
         if (current.status === 'revoked' || current.status === 'expired') {
           setPair(null);
           setMessage(current.status === 'revoked' ? pairRemoteRevoked : pairCodeExpired);
           return;
         }
-        setPair(current);
         if (current.status === 'paired') {
-          const currentIdentity = await loadMobileIdentity();
+          const currentIdentity = await savePairedMobileIdentity(current);
+          if (!active) return;
           setIdentity(currentIdentity);
-          await refreshDevices(currentIdentity);
           setMessage(pairComplete);
+          void refreshDevices(currentIdentity).catch(() => undefined);
         }
+        setPair(current);
       } catch { /* The visible controls keep a recovery path. */ }
+      finally { polling = false; }
     }, 1800);
-    return () => clearInterval(timer);
-  }, [pair, refreshDevices, pairRemoteRevoked, pairCodeExpired, pairComplete]);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [busy, pair, refreshDevices, pairRemoteRevoked, pairCodeExpired, pairComplete]);
 
   const beginPair = async () => {
     setBusy(true);
@@ -74,7 +111,13 @@ export default function PairScreen() {
       setPair(credential);
       setMessage(t.pairingMessage);
     } catch (error) {
-      setMessage(handoffErrorMessage(t, error));
+      if (identity && isUnavailableMobileIdentity(error)) {
+        setIdentity(null);
+        setDevices([]);
+        setMessage(pairingRegistrationUnavailable);
+      } else {
+        setMessage(handoffErrorMessage(t, error));
+      }
     } finally { setBusy(false); }
   };
 
@@ -91,7 +134,12 @@ export default function PairScreen() {
         setPair({ ...pair, status: 'paired' });
       }
     } catch (error) {
-      setMessage(handoffErrorMessage(t, error));
+      if (pair.status !== 'paired' && isExpiredPairLookup(error, pair.expiresAt)) {
+        setPair((current) => current === pair ? null : current);
+        setMessage(t.pairCodeExpired);
+      } else {
+        setMessage(handoffErrorMessage(t, error));
+      }
     } finally { setBusy(false); }
   };
 
@@ -99,7 +147,7 @@ export default function PairScreen() {
     if (!identity) return;
     setRemovingId(device.id);
     try {
-      await revokePair({ code: device.id, receiverId: identity.receiverId, token: identity.token, role: 'mobile', phrase: '', expiresAt: 0, status: 'paired' });
+      await revokePair({ code: device.id, attemptId: device.attemptId, receiverId: identity.receiverId, token: identity.token, role: 'mobile', phrase: '', expiresAt: 0, status: 'paired' });
       await refreshDevices(identity);
       if (pair?.code === device.id) setPair(null);
       setMessage(`${device.label} ${t.pairRemoveLabel}`);
@@ -116,6 +164,12 @@ export default function PairScreen() {
   };
 
   const canStart = identityReady && !identityError && (!pair || pair.status === 'paired');
+  const retryIdentityCheck = () => {
+    setIdentityReady(false);
+    setIdentityError(false);
+    setMessage('');
+    setIdentityCheck((attempt) => attempt + 1);
+  };
   return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.content}>
     <View style={styles.pageIntro}>
       <Text style={styles.eyebrow}>{t.pcLinkEyebrow}</Text>
@@ -131,6 +185,10 @@ export default function PairScreen() {
         <Pressable accessibilityRole="button" accessibilityLabel={`${device.label}${t.pairRemoveLabel}`} disabled={removingId === device.id} onPress={() => confirmRemoveDevice(device)} style={styles.remove}><Text style={styles.removeText}>{removingId === device.id ? t.pairRemoving : t.pairRemove}</Text></Pressable>
       </View>)}
     </View>
+
+    {identityError && <Pressable accessibilityRole="button" onPress={retryIdentityCheck} style={styles.secondary}>
+      <Text style={styles.secondaryText}>{t.pairingRegistrationRetry}</Text>
+    </Pressable>}
 
     {canStart && <View style={styles.card}>
       <Text style={styles.label}>{t.pairAddPc}</Text>

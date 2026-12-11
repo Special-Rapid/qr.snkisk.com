@@ -6,6 +6,9 @@
   "minimum_chrome_version": "121",
   "permissions": ["activeTab", "notifications", "storage", "alarms"],
   "host_permissions": ["https://qr.snkisk.com/*"],
+  "externally_connectable": {
+    "matches": ["https://qr.snkisk.com/*"]
+  },
   "background": {
     "service_worker": "handoff-background.js",
     "type": "module"

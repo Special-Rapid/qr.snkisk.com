@@ -84,3 +84,12 @@ nav { display:grid; gap:5px; }
 .danger-button { margin-top:18px; color:var(--danger); }
 @media (max-width:1080px) { .app-shell { display:block; } .rail { gap:16px; padding:18px clamp(16px,4vw,32px); border-right:0; border-bottom:1px solid var(--line); } .brand { padding:0 4px; } nav { display:flex; flex-wrap:wrap; } .nav-item { flex:1 1 92px; text-align:center; } .rail-note { display:none; } .main-content { padding:42px clamp(20px,6vw,64px) 64px; } }
 @media (max-width:620px) { .main-content { padding:34px 20px 60px; } .setup-progress { margin-bottom:34px; } .setup-card,.pairing-card { padding:23px; } .page-heading { display:block; } .notification-controls { justify-items:start; margin-top:22px; } .notification-controls p { text-align:left; } .event { display:block; } .event-actions { margin-top:18px; } .event-actions > * { flex:1; } .device-grid { grid-template-columns:1fr; margin-top:30px; } .settings-stack { margin-top:30px; } }
+
+#pairing-proof-dialog, #pairing-invitation-dialog { width:min(100% - 32px,420px); padding:24px; border:1px solid var(--line); border-radius:16px; background:var(--surface); color:var(--ink); }
+#pairing-proof-dialog::backdrop, #pairing-invitation-dialog::backdrop { background:rgb(7 19 39 / .55); }
+#pairing-proof-dialog h2, #pairing-invitation-dialog h2 { margin:0; }
+#pairing-proof-dialog p, #pairing-invitation-dialog p { margin:8px 0 16px; color:var(--ink-soft); }
+#pairing-proof-dialog button { margin-top:16px; }
+#pairing-invitation-dialog form { display:grid; gap:8px; }
+#pairing-invitation { width:100%; min-height:44px; padding:8px 12px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--ink); font:inherit; }
+.pairing-invitation-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }

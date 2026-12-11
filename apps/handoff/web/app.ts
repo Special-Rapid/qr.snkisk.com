@@ -3,17 +3,34 @@ type Locale = "ja" | "en";
 type Theme = "system" | "light" | "dark";
 type Preferences = { theme: Theme; locale: Locale };
 type CredentialFields = { code?: unknown; token?: unknown; status?: unknown; receiverId?: unknown; phrase?: unknown; expiresAt?: unknown; peerLabel?: unknown; selfConfirmed?: unknown; role?: unknown };
+type PairIdentity = { code: string; receiverId: string; epoch: number };
+type RevocationFeedback = "revokePending" | "revokeUnconfirmed" | "revokeDone";
+type LocalRevocation = { pair: PairIdentity; awaitingResponse: boolean; unpairedEpoch: number | null };
 type EventFields = { id?: unknown; host?: unknown; data?: unknown; createdAt?: unknown; openUrl?: unknown; expiresAt?: unknown };
 type ConnectorFields = { extensionId?: unknown };
 type PendingAck = { attempt: number; expiresAt: number; timer: number };
 type ReceiverState = {
   pairing: boolean; credential: CredentialFields | null | undefined; socket: WebSocket | null; poll: number | null;
+  socketRetryTimer: number | null;
+  socketRetryDelay: number;
+  pairingError: string;
+  pairEpoch: number;
+  localRevocation: LocalRevocation | null;
+  revocationFeedback: RevocationFeedback | null;
+  connectorRequest: number;
+  connectorStatusSequence: number;
+  appliedConnectorStatusSequence: number;
   events: Map<unknown, EventFields>; extensionId: unknown; connector: ConnectorFields | null | undefined; connectorError: unknown;
   pendingAcks: Map<unknown, PendingAck>; preferences: Preferences; activeView: unknown;
   notification: { enabled: boolean; statusKey: string; status: string; isError: boolean; supported: boolean };
 };
 type ApiOptions = Omit<RequestInit, "body"> & { body?: unknown };
 type Fields = Record<string, unknown>;
+type ApiError = Error & { status: number; code: unknown; siteKey?: string };
+type ExtensionRuntime = {
+  lastError?: unknown;
+  sendMessage(id: string, message: { type: "connector.claim"; token: string; extensionId: string }, callback: (response: unknown) => void): void;
+};
 
 import { isCanonicalPairCode, pairPath, receiverApiPath, safeEventUrl } from "/request-boundaries.js";
 
@@ -23,27 +40,30 @@ const key = "qr-scan-web-receiver";
 const preferencesKey = "qr-scan-web-receiver-preferences";
 const messages = {
   ja: {
+    pairInvitationTitle: "新しいPCへの招待", pairInvitationBody: "管理者から受け取った招待コードを入力してください。", pairInvitationLabel: "招待コード", pairInvitationContinue: "続ける", pairInvitationInvalid: "招待コードを確認できませんでした。新しい招待が必要な場合は管理者に連絡してください。",
     navInbox: "受信箱", navDevices: "デバイス", navSettings: "設定", navMenu: "メインメニュー", railNote: "スマホで読み取った内容を、このPCで安全に開けます。", progressLabel: "セットアップの進行状況", notificationForeground: "スマホから新しい読み取り結果が届きました。",
-    setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
+    setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", pairVerificationTitle: "連携の確認", pairVerificationBody: "確認を完了すると、連携コードを作成します。", pairVerificationCancel: "キャンセル", pairVerificationFailed: "連携の確認を完了できませんでした。もう一度試してください。", pairSaveFailed: "新しい連携コードを保存できませんでした。もう一度試してください。", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
     pairCodeEyebrow: "スマホで入力するコード", pairCodeKicker: "スマホで入力してください", pairCodeTitle: "スマホアプリを開いてコードを入力", pairCodeBody: "入力後、この画面に確認フレーズが表示されます。", pairPhraseLabel: "確認フレーズ", pairConfirm: "このPCで確認する", pairRestart: "別のコードを作る", pairWaiting: "スマホアプリでコードを入力してください。", pairClaimed: "がコードを入力しました。確認フレーズを見比べてから確認してください。", pairComplete: "連携が完了しました。", pairExpired: "連携コードの有効期限が切れました。もう一度作成してください。", pairRevoked: "この連携は解除されました。もう一度連携してください。", pairExpiry: "残り {{time}}",
     inboxEyebrow: "PC連携", inboxTitle: "受信箱", inboxBody: "スマホから届いた内容を、ここで確認して開けます。", notificationEnable: "Web通知を有効にする", notificationEnabled: "Web通知は有効です", notificationReady: "このブラウザに届くようになりました。", notificationPreparing: "通知を準備しています…", notificationNeedPair: "先にスマホと連携してください。", notificationUnsupported: "このブラウザはWeb通知に対応していません。", notificationDenied: "通知は許可されませんでした。ブラウザ設定から許可できます。", notificationUnknown: "通知の状態を確認できませんでした。ページを再読み込みしてください。", pushUnavailable: "Web通知はまだ準備中です。管理者が通知設定を完了した後、もう一度試してください。", recentTitle: "最近の受信", connectionChecking: "接続を確認中", connectionNone: "未接続", connectionActive: "接続中 {{count}}台", emptyKicker: "準備完了", emptyTitle: "まだ受信はありません", emptyBody: "スマホでQRコード、バーコード、URL文字列を読み取るとここに届きます。", eventUrl: "リンク", eventText: "文字列", copy: "コピー", copied: "コピーしました", open: "開く",
     devicesEyebrow: "連携先", devicesTitle: "デバイス", devicesBody: "このPCに接続している端末と高速通知を管理します。", thisPcLabel: "このPC", thisBrowser: "このブラウザ", connectedDevices: "接続中のデバイス", noDevices: "連携すると、ここにスマホの名前が表示されます。", mobileConnected: "連携中のスマホ: {{mobile}}。通知と受信箱はこのページでまとめて管理します。", mobileConnector: "連携中のスマホ: {{mobile}}。Chrome拡張もこのPCの高速通知用に接続されています。", fastNotificationKicker: "Chrome拡張", fastNotificationTitle: "高速通知", connectorNone: "Chrome拡張を入れると、このPCへの高速通知に使えます。受信箱は増えません。", connectorFound: "Chrome拡張を検出しました。接続すると、追加の連携コードなしで高速通知を使えます。", connectorConnected: "Chrome拡張が高速通知コネクタとして接続済みです。通知を押すと、URLは直接開き、文字列はこの受信箱を開きます。", connectorConnecting: "Chrome拡張を接続しています…", connectorConnect: "Chrome拡張を接続", connectorDisconnect: "Chrome拡張を解除",
-    settingsEyebrow: "このブラウザ", settingsTitle: "設定", settingsBody: "表示と言語の設定はこの端末だけに保存されます。", appearanceTitle: "外観", appearanceBody: "画面の明るさを選べます。", themeSystem: "システム", themeLight: "ライト", themeDark: "ダーク", languageTitle: "言語", languageBody: "表示する言語を選べます。", notificationTitle: "通知", notificationBody: "Webを閉じていても、スマホからの受信を通知できます。", privacyTitle: "連携とプライバシー", privacyBody: "リンクは自動で開きません。受信内容は未読のまま10分で消えます。", disconnectPc: "このPCとの連携を解除", revokeNone: "解除する連携はありません。", revokeDone: "このPCとの連携を解除しました。", revokeConfirm: "このPCとスマホの連携を解除しますか？",
+    settingsEyebrow: "このブラウザ", settingsTitle: "設定", settingsBody: "表示と言語の設定はこの端末だけに保存されます。", appearanceTitle: "外観", appearanceBody: "画面の明るさを選べます。", themeSystem: "システム", themeLight: "ライト", themeDark: "ダーク", languageTitle: "言語", languageBody: "表示する言語を選べます。", notificationTitle: "通知", notificationBody: "Webを閉じていても、スマホからの受信を通知できます。", privacyTitle: "連携とプライバシー", privacyBody: "リンクは自動で開きません。受信内容は未読のまま10分で消えます。", disconnectPc: "このPCとの連携を解除", revokeNone: "解除する連携はありません。", revokeDone: "このPCとの連携を解除しました。", revokePending: "このPCの受信を停止しました。連携解除を確認しています。", revokeUnconfirmed: "このPCの受信を停止しました。連携解除の完了を確認できませんでした。", revokeConfirm: "このPCとスマホの連携を解除しますか？",
     genericError: "通信に失敗しました。", rateLimited: "試行回数が多すぎます。少し待ってから試してください。", expired: "連携コードの有効期限が切れました。", unauthorized: "連携情報を確認できませんでした。", alreadyClaimed: "このコードは別のスマホで入力済みです。", invalidSubscription: "このブラウザでは通知を登録できませんでした。", linkExpired: "Chrome拡張の接続時間が切れました。もう一度試してください。", connectorFailure: "Chrome拡張を接続できませんでした。拡張を再読み込みしてから、もう一度接続してください。"
   },
   en: {
+    pairInvitationTitle: "Invitation for a new PC", pairInvitationBody: "Enter the invitation code you received from your administrator.", pairInvitationLabel: "Invitation code", pairInvitationContinue: "Continue", pairInvitationInvalid: "Could not verify the invitation. Contact your administrator if you need a new one.",
     navInbox: "Inbox", navDevices: "Devices", navSettings: "Settings", navMenu: "Main menu", railNote: "Open content scanned on your phone safely on this PC.", progressLabel: "Setup progress", notificationForeground: "A new scan result arrived from your phone.",
-    setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
+    setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", pairVerificationTitle: "Confirm pairing", pairVerificationBody: "Complete the check to create a pairing code.", pairVerificationCancel: "Cancel", pairVerificationFailed: "The check could not be completed. Please try again.", pairSaveFailed: "Could not save the new link code. Please try again.", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
     pairCodeEyebrow: "Enter this code on your phone", pairCodeKicker: "Use the phone app", pairCodeTitle: "Open the app and enter the code", pairCodeBody: "A confirmation phrase appears here after the code is entered.", pairPhraseLabel: "Confirmation phrase", pairConfirm: "Confirm on this PC", pairRestart: "Create another code", pairWaiting: "Enter the code in the phone app.", pairClaimed: " entered the code. Compare the confirmation phrase before confirming.", pairComplete: "Linking is complete.", pairExpired: "The link code expired. Create a new one.", pairRevoked: "This link was removed. Link again.", pairExpiry: "{{time}} remaining",
     inboxEyebrow: "PC link", inboxTitle: "Inbox", inboxBody: "Review and open content delivered from your phone.", notificationEnable: "Enable web notifications", notificationEnabled: "Web notifications enabled", notificationReady: "This browser can now receive notifications.", notificationPreparing: "Preparing notifications…", notificationNeedPair: "Link a phone first.", notificationUnsupported: "This browser does not support web notifications.", notificationDenied: "Notifications were not allowed. You can allow them in your browser settings.", notificationUnknown: "Could not check notification status. Reload this page.", pushUnavailable: "Web notifications are not ready yet. Ask the administrator to finish notification setup, then try again.", recentTitle: "Recent deliveries", connectionChecking: "Checking connection", connectionNone: "Not connected", connectionActive: "{{count}} connected", emptyKicker: "Ready", emptyTitle: "Nothing received yet", emptyBody: "QR codes, barcodes, and URL text scanned on the phone arrive here.", eventUrl: "Link", eventText: "Text", copy: "Copy", copied: "Copied", open: "Open",
     devicesEyebrow: "Connections", devicesTitle: "Devices", devicesBody: "Manage devices linked to this PC and fast notifications.", thisPcLabel: "This PC", thisBrowser: "This browser", connectedDevices: "Connected devices", noDevices: "A linked phone will appear here.", mobileConnected: "Linked phone: {{mobile}}. Manage notifications and the inbox on this page.", mobileConnector: "Linked phone: {{mobile}}. Chrome extension fast notifications are also connected.", fastNotificationKicker: "Chrome extension", fastNotificationTitle: "Fast notifications", connectorNone: "Install the Chrome extension to use fast notifications on this PC. It does not create another inbox.", connectorFound: "Chrome extension found. Connect it to use fast notifications without another link code.", connectorConnected: "The Chrome extension is connected for fast notifications. URLs open directly; text opens this inbox.", connectorConnecting: "Connecting the Chrome extension…", connectorConnect: "Connect Chrome extension", connectorDisconnect: "Disconnect Chrome extension",
-    settingsEyebrow: "This browser", settingsTitle: "Settings", settingsBody: "Appearance and language are saved only in this browser.", appearanceTitle: "Appearance", appearanceBody: "Choose how the interface looks.", themeSystem: "System", themeLight: "Light", themeDark: "Dark", languageTitle: "Language", languageBody: "Choose the interface language.", notificationTitle: "Notifications", notificationBody: "Get notified even when this web page is closed.", privacyTitle: "Link and privacy", privacyBody: "Links never open automatically. Unread content expires after ten minutes.", disconnectPc: "Disconnect this PC", revokeNone: "There is no link to remove.", revokeDone: "This PC was disconnected.", revokeConfirm: "Disconnect this PC and phone?",
+    settingsEyebrow: "This browser", settingsTitle: "Settings", settingsBody: "Appearance and language are saved only in this browser.", appearanceTitle: "Appearance", appearanceBody: "Choose how the interface looks.", themeSystem: "System", themeLight: "Light", themeDark: "Dark", languageTitle: "Language", languageBody: "Choose the interface language.", notificationTitle: "Notifications", notificationBody: "Get notified even when this web page is closed.", privacyTitle: "Link and privacy", privacyBody: "Links never open automatically. Unread content expires after ten minutes.", disconnectPc: "Disconnect this PC", revokeNone: "There is no link to remove.", revokeDone: "This PC was disconnected.", revokePending: "This PC has stopped receiving. Checking whether disconnection is complete.", revokeUnconfirmed: "This PC has stopped receiving. We could not confirm that disconnection completed.", revokeConfirm: "Disconnect this PC and phone?",
     genericError: "Could not connect.", rateLimited: "Too many attempts. Wait a moment and try again.", expired: "The link code expired.", unauthorized: "Could not verify link information.", alreadyClaimed: "Another phone has already entered this code.", invalidSubscription: "Could not register notifications in this browser.", linkExpired: "The Chrome extension connection expired. Connect it again.", connectorFailure: "Could not connect the Chrome extension. Reload the extension and try again."
   }
 };
 
 const state: ReceiverState = {
-  pairing: false, credential: loadCredential() as ReceiverState["credential"], socket: null, poll: null, events: new Map(), extensionId: null, connector: null, connectorError: "", pendingAcks: new Map(),
+  pairing: false, pairingError: "", pairEpoch: 0, localRevocation: null, revocationFeedback: null, credential: loadCredential() as ReceiverState["credential"], socket: null, poll: null, socketRetryTimer: null, socketRetryDelay: 2000, events: new Map(),
+  connectorRequest: 0, connectorStatusSequence: 0, appliedConnectorStatusSequence: 0, extensionId: null, connector: null, connectorError: "", pendingAcks: new Map(),
   preferences: loadPreferences(), activeView: "inbox", notification: { enabled: false, statusKey: "", status: "", isError: false, supported: true }
 };
 const $ = <S extends string>(selector: S) => document.querySelector(selector)! as S extends "#event-template" ? HTMLTemplateElement : S extends "#confirm-web" | "#notification-button" | "#settings-notification-button" ? HTMLButtonElement : HTMLElement;
@@ -97,7 +117,10 @@ function applyPreferences() {
     button.setAttribute("aria-pressed", String(selected));
   });
   $("#this-pc-name").textContent = t("thisBrowser");
-  if (state.credential?.status === "paired") { renderInbox(); renderConnector(); } else if (state.credential) renderPairing(); else renderUnpaired();
+  if (state.credential?.status === "paired") { renderInbox(); renderConnector(); }
+  else if (state.credential) renderPairing();
+  else if (state.revocationFeedback) renderRevocationFeedback(state.revocationFeedback);
+  else setUnpairedFeedback(t("setupBody"));
   renderPairingPending();
   renderNotificationControls();
   state.events.forEach((event) => refreshEventCopy(event));
@@ -118,70 +141,262 @@ function renderPairingPending() {
   }
 }
 
+type PairingWidget = {
+  render(target: HTMLElement, options: {
+    sitekey: string; action: string; theme: string; language: Locale; size: "compact";
+    callback(token: string): void; "error-callback"(): void; "expired-callback"(): void; "timeout-callback"(): void;
+  }): string;
+  remove(widgetId: string): void;
+};
+
+let widgetLoad: Promise<PairingWidget> | undefined;
+
+function loadPairingWidget(): Promise<PairingWidget> {
+  const provider = () => (window as Window & { turnstile?: PairingWidget }).turnstile;
+  const available = provider();
+  if (available) return Promise.resolve(available);
+  if (widgetLoad) return widgetLoad;
+  widgetLoad = new Promise<PairingWidget>((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    script.async = true;
+    const fail = () => {
+      window.clearTimeout(timeout);
+      script.remove();
+      reject(new Error(t("pairVerificationFailed")));
+    };
+    const timeout = window.setTimeout(fail, 10_000);
+    script.addEventListener("error", fail, { once: true });
+    script.addEventListener("load", () => {
+      const widget = provider();
+      if (!widget) return fail();
+      window.clearTimeout(timeout);
+      resolve(widget);
+    }, { once: true });
+    document.head.append(script);
+  }).catch(error => {
+    widgetLoad = undefined;
+    throw error;
+  });
+  return widgetLoad;
+}
+
+function verifyPairingInBrowser(siteKey: string): Promise<string> {
+  const dialog = document.querySelector<HTMLDialogElement>("#pairing-proof-dialog")!;
+  const container = $("#pairing-proof-widget");
+  const cancel = $("#pairing-proof-cancel");
+  return new Promise((resolve, reject) => {
+    let render: { widget: PairingWidget; id: string } | undefined;
+    let finished = false;
+    const settle = (token?: string, error?: unknown) => {
+      if (finished) return;
+      finished = true;
+      cancel.removeEventListener("click", cancelAttempt);
+      dialog.removeEventListener("cancel", onCancel);
+      try {
+        if (render) render.widget.remove(render.id);
+      } catch {
+        // Provider cleanup must not block closing the dialog or a retry.
+      }
+      container.replaceChildren();
+      dialog.close();
+      if (token) resolve(token);
+      else reject(error ?? new Error(t("pairVerificationFailed")));
+    };
+    const cancelAttempt = () => settle(undefined, new DOMException("", "AbortError"));
+    const onCancel = (event: Event) => { event.preventDefault(); cancelAttempt(); };
+    cancel.addEventListener("click", cancelAttempt);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.showModal();
+    void loadPairingWidget().then(widget => {
+      if (finished) return;
+      const id = widget.render(container, {
+        sitekey: siteKey, action: "qr_pairing", language: state.preferences.locale, size: "compact",
+        theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+        callback: token => settle(token),
+        "error-callback": () => settle(), "expired-callback": () => settle(), "timeout-callback": () => settle(),
+      });
+      if (finished) widget.remove(id);
+      else render = { widget, id };
+    }).catch(error => settle(undefined, error));
+  });
+}
+
+function promptPairingInvitation(): Promise<string> {
+  const dialog = $("#pairing-invitation-dialog") as HTMLDialogElement;
+  const input = $("#pairing-invitation") as HTMLInputElement;
+  dialog.returnValue = "";
+  return new Promise((resolve, reject) => {
+    dialog.addEventListener("close", () => {
+      const invitation = input.value;
+      input.value = "";
+      if (dialog.returnValue === "accept") resolve(invitation);
+      else reject(new DOMException("", "AbortError"));
+    }, { once: true });
+    dialog.showModal();
+  });
+}
+
+async function requestPairingCode(invitation?: string): Promise<Fields> {
+  const body = { label: browserLabel(), invitation };
+  try {
+    return await api("/api/v1/pairs", { method: "POST", body }) as Fields;
+  } catch (error) {
+    const reply = error as Partial<ApiError> | null;
+    if (!invitation && reply?.status === 403 && reply.code === "pair_invitation_required") {
+      return requestPairingCode(await promptPairingInvitation());
+    }
+    if (reply?.status !== 428 || reply.code !== "pairing_proof_required" || !reply.siteKey) throw error;
+    const proof = await verifyPairingInBrowser(reply.siteKey);
+    return await api("/api/v1/pairs", { method: "POST", body: { ...body, proof } }) as Fields;
+  }
+}
+
 async function startPairing() {
   if (state.pairing) return;
+  const action = state.credential ? $("#restart-pairing") : $("#start-pairing");
+  const hadActionFocus = document.activeElement === action;
+  let created = false;
+  if (state.revocationFeedback) {
+    state.revocationFeedback = null;
+    setUnpairedFeedback(t("setupBody"));
+  }
   state.pairing = true;
+  state.pairingError = "";
   renderPairingPending();
-  closeConnection();
   try {
-    const pair = await api("/api/v1/pairs", { method: "POST", body: { label: browserLabel() } }) as Fields;
-    if (!isCanonicalPairCode(pair.code)) throw new Error(t("unauthorized"));
-    state.credential = { ...pair, role: "web" };
-    sessionStorage.setItem(key, JSON.stringify(state.credential));
+    const pair = await requestPairingCode();
+    if (!isCanonicalPairCode(pair.code) || typeof pair.receiverId !== "string") throw new Error(t("unauthorized"));
+    const credential: CredentialFields = { ...pair, role: "web" };
+    try { sessionStorage.setItem(key, JSON.stringify(credential)); }
+    catch { throw new Error(t("pairSaveFailed")); }
+    closeConnection();
+    resetPairContext();
+    state.credential = credential;
     renderPairing();
-    await refreshPairing();
-  } catch (error) { renderUnpaired(messageFor(error), true); }
-  finally { state.pairing = false; renderPairingPending(); }
+    created = true;
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "AbortError")) {
+      const retryMessage = messageFor(error);
+      if (!state.credential) setUnpairedFeedback(retryMessage, true);
+      else {
+        state.pairingError = retryMessage;
+        setPairStatus(retryMessage, true);
+      }
+    }
+  } finally {
+    state.pairing = false;
+    renderPairingPending();
+    if (!created && hadActionFocus && document.activeElement === document.body && !action.closest("[hidden]")) action.focus();
+  }
+  await refreshPairing();
 }
 
 async function resumePairing() { renderPairing(); await refreshPairing(); }
 
 async function refreshPairing() {
-  if (!state.credential) return;
+  const pending = state.credential;
+  if (!pending || state.pairing) return;
+  if (typeof pending.receiverId !== "string") return renderUnpaired(t("unauthorized"), true, true);
+  if (state.poll !== null) window.clearTimeout(state.poll);
+  state.poll = null;
   try {
-    const detail = await api(pairPath(state.credential.code, "status"), { headers: authHeaders() }) as Fields;
-    const credential = { ...state.credential, ...detail };
-    if (!isCanonicalPairCode(credential.code)) return renderUnpaired(t("unauthorized"), true);
+    const detail = await api(pairPath(pending.code, "status"), { headers: pairingHeaders(pending.receiverId) }) as Fields;
+    if (state.credential !== pending || state.pairing) return;
+    if (detail.code !== pending.code || (detail.attemptId ?? detail.receiverId) !== pending.receiverId) {
+      if (pending.status !== "paired") return renderUnpaired(t("pairExpired"), true, true);
+      return setPairStatus(t("unauthorized"), true);
+    }
+    if (detail.status === "revoked") {
+      observeRevocation(t("pairRevoked"), pending.status !== "paired");
+      return;
+    }
+    const credential = {
+      ...pending, status: detail.status, phrase: detail.phrase, expiresAt: detail.expiresAt,
+      peerLabel: detail.peerLabel, selfConfirmed: detail.selfConfirmed,
+    };
     state.credential = credential;
     if (detail.status === "paired") {
       localStorage.setItem(key, JSON.stringify(state.credential));
       sessionStorage.removeItem(key);
       renderInbox();
       await Promise.all([loadEvents(), syncConnector(), refreshWebPushStatus()]);
-      openSocket();
+      if (state.credential === credential && !state.pairing) openSocket();
       return;
     }
-    if (detail.status === "expired") return renderUnpaired(t("pairExpired"), true);
-    if (detail.status === "revoked") return renderUnpaired(t("pairRevoked"), true);
+    if (detail.status === "expired") return renderUnpaired(t("pairExpired"), true, pending.status !== "paired");
     renderPairing();
-    state.poll = window.setTimeout(refreshPairing, 1800);
-  } catch (error) { setPairStatus(messageFor(error), true); }
+    schedulePairRefresh();
+  } catch (error) { handlePairAttemptError(pending, error); }
 }
 
 async function confirmPair(role: string) {
-  if (!state.credential) return;
+  const pending = state.credential;
+  if (!pending || state.pairing || typeof pending.receiverId !== "string") return;
   try {
-    const response = await api(pairPath(state.credential.code, "confirm"), { method: "POST", body: { role, token: state.credential.token } }) as { status?: unknown };
+    const response = await api(pairPath(pending.code, "confirm"), {
+      method: "POST", body: { role, token: pending.token, attemptId: pending.receiverId },
+    }) as { status?: unknown; attemptId?: unknown };
+    if (state.credential !== pending || state.pairing) return;
+    if (response.attemptId !== undefined && response.attemptId !== pending.receiverId) {
+      return renderUnpaired(t("pairExpired"), true, true);
+    }
     setPairStatus(response.status === "paired" ? t("pairComplete") : t("pairWaiting"));
     $("#confirm-web").disabled = true;
     await refreshPairing();
-  } catch (error) { setPairStatus(messageFor(error), true); }
+  } catch (error) { handlePairAttemptError(pending, error); }
 }
 
-async function loadEvents() {
-  if (!state.credential) return;
-  const data = await api(`${pairPath(state.credential.code, "events")}?receiver=${encodeURIComponent(state.credential.receiverId as Parameters<typeof encodeURIComponent>[0])}`, { headers: authHeaders() }) as { events: unknown };
-  await Promise.all((data.events as EventFields[]).map(async (event) => { addEvent(event); await acknowledgeEvent(event.id, event.expiresAt); }));
+function handlePairAttemptError(pending: CredentialFields, error: unknown) {
+  if (state.credential !== pending || state.pairing) return;
+  const reply = error as Partial<ApiError> | null;
+  const expired = (reply?.status === 410 && reply.code === "expired")
+    || (reply?.status === 409 && reply.code === "pair_attempt_changed")
+    || (reply?.status === 404 && reply.code === "not_found"
+      && typeof pending.expiresAt === "number" && pending.expiresAt <= Date.now());
+  if (pending.status !== "paired" && expired) return renderUnpaired(t("pairExpired"), true, true);
+  setPairStatus(messageFor(error), true);
+  if (pending.status === "paired") return;
+  if (reply?.status === 401) $("#restart-pairing").hidden = false;
+  else schedulePairRefresh();
 }
 
-function openSocket() {
-  if (!state.credential || state.socket) return;
+function schedulePairRefresh() {
+  if (state.poll === null) state.poll = window.setTimeout(refreshPairing, 1800);
+}
+
+function activePair(): PairIdentity | null {
+  const credential = state.credential;
+  if (credential?.status !== "paired" || !isCanonicalPairCode(credential.code)
+    || typeof credential.receiverId !== "string" || !credential.receiverId) return null;
+  return { code: credential.code, receiverId: credential.receiverId, epoch: state.pairEpoch };
+}
+
+function isActivePair(pair: PairIdentity): boolean {
+  return state.pairEpoch === pair.epoch && state.credential?.status === "paired"
+    && state.credential.code === pair.code && state.credential.receiverId === pair.receiverId;
+}
+
+async function loadEvents(pair = activePair()) {
+  if (!pair || !isActivePair(pair)) return;
+  const data = await api(`${pairPath(pair.code, "events")}?receiver=${encodeURIComponent(pair.receiverId)}`, { headers: authHeaders() }) as { events: unknown };
+  if (!isActivePair(pair)) return;
+  await Promise.all((data.events as EventFields[]).map(async (event) => {
+    addEvent(event);
+    await acknowledgeEvent(pair, event.id, event.expiresAt);
+  }));
+}
+
+function openSocket(pair = activePair()) {
+  if (!pair || !isActivePair(pair) || state.socket || state.socketRetryTimer !== null) return;
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(`${protocol}//${location.host}${pairPath(state.credential.code, "ws")}`);
+  const socket = new WebSocket(`${protocol}//${location.host}${pairPath(pair.code, "ws")}`);
   state.socket = socket;
+  const ownsSocket = () => state.socket === socket && isActivePair(pair);
   socket.addEventListener("message", (message: MessageEvent<unknown>) => {
+    if (!ownsSocket()) return;
     const data = JSON.parse(message.data as string) as { type?: unknown; event?: unknown; mobileLabel?: unknown; by?: unknown };
-    if (data.type === "handoff") void receiveHandoff(data.event);
+    if (data.type === "handoff") void receiveHandoff(pair, data.event);
     if (data.type === "claimed") {
       state.credential = { ...state.credential, peerLabel: data.mobileLabel };
       renderPairing();
@@ -189,31 +404,78 @@ function openSocket() {
       $("#confirm-web").disabled = false;
     }
     if (data.type === "paired") void refreshPairing();
-    if (data.type === "revoked") renderUnpaired(`${data.by} ${t("pairRevoked")}`, true);
+    if (data.type === "revoked") observeRevocation(`${data.by} ${t("pairRevoked")}`);
   });
-  socket.addEventListener("open", () => { void loadEvents(); });
-  socket.addEventListener("close", () => { state.socket = null; if (state.credential?.status === "paired") window.setTimeout(openSocket, 2000); });
+  socket.addEventListener("open", () => {
+    if (!ownsSocket()) return;
+    state.socketRetryDelay = 2000;
+    void loadEvents(pair).catch(() => {});
+  });
+  socket.addEventListener("close", () => {
+    if (!ownsSocket()) return;
+    state.socket = null;
+    const delay = state.socketRetryDelay;
+    state.socketRetryDelay = Math.min(30_000, delay * 2);
+    state.socketRetryTimer = window.setTimeout(() => {
+      state.socketRetryTimer = null;
+      if (!isActivePair(pair)) return;
+      void loadEvents(pair).catch(() => {});
+      openSocket(pair);
+    }, delay + Math.floor(Math.random() * delay / 4));
+  });
 }
 
-function closeConnection() { if (state.poll) window.clearTimeout(state.poll); state.poll = null; state.socket?.close(); state.socket = null; }
+function closeConnection() {
+  if (state.poll !== null) window.clearTimeout(state.poll);
+  state.poll = null;
+  if (state.socketRetryTimer !== null) window.clearTimeout(state.socketRetryTimer);
+  state.socketRetryTimer = null;
+  state.socketRetryDelay = 2000;
+  const socket = state.socket;
+  state.socket = null;
+  socket?.close();
+}
 
-function renderUnpaired(message = "", isError = false) {
-  closeConnection();
-  state.credential = null;
-  state.connector = null;
+function resetPairContext() {
+  state.pairEpoch += 1;
+  state.localRevocation = null;
+  state.revocationFeedback = null;
   for (const pending of state.pendingAcks.values()) window.clearTimeout(pending.timer);
   state.pendingAcks.clear();
-  sessionStorage.removeItem(key);
-  localStorage.removeItem(key);
+  state.events.clear();
+  $("#event-list").replaceChildren();
+  $("#empty-inbox").hidden = false;
+  state.connector = null;
+  state.connectorError = "";
   state.notification = { enabled: false, statusKey: "", status: "", isError: false, supported: true };
+  $("#notification-button").disabled = false;
+  $("#settings-notification-button").disabled = false;
+}
+
+function renderUnpaired(message = "", isError = false, retainSavedLink = false) {
+  closeConnection();
+  state.pairingError = "";
+  const focusSetup = $("#pairing-panel").contains(document.activeElement);
+  const previous = state.credential;
+  state.credential = null;
+  resetPairContext();
+  if (previous) {
+    removeSavedAttempt(sessionStorage, previous);
+    if (!retainSavedLink) removeSavedAttempt(localStorage, previous);
+  }
   $("#unpaired-panel").hidden = false;
   $("#pairing-panel").hidden = true;
   $("#inbox-panel").hidden = true;
   $("#connector-panel").hidden = true;
-  $("#inbox-description").textContent = message || t("setupBody");
-  $("#inbox-description").classList.toggle("is-error", isError);
+  setUnpairedFeedback(message || t("setupBody"), isError);
   renderDeviceSummary();
   renderNotificationControls();
+  if (focusSetup) $("#start-pairing").focus();
+}
+
+function removeSavedAttempt(storage: Storage, attempt: CredentialFields) {
+  const saved = readSavedCredential(storage);
+  if (saved?.code === attempt.code && saved?.receiverId === attempt.receiverId) storage.removeItem(key);
 }
 
 function renderPairing() {
@@ -234,10 +496,12 @@ function renderPairing() {
   $("#confirm-web").hidden = !claimed;
   $("#confirm-web").disabled = !claimed || Boolean(state.credential.selfConfirmed);
   $("#restart-pairing").hidden = claimed;
-  setPairStatus(claimed ? `${state.credential.peerLabel}${t("pairClaimed")}` : t("pairWaiting"));
+  if (claimed) state.pairingError = "";
+  setPairStatus(state.pairingError || (claimed ? `${state.credential.peerLabel}${t("pairClaimed")}` : t("pairWaiting")), Boolean(state.pairingError));
 }
 
 function renderInbox() {
+  state.pairingError = "";
   $("#unpaired-panel").hidden = true;
   $("#pairing-panel").hidden = true;
   $("#inbox-panel").hidden = false;
@@ -325,52 +589,68 @@ function showForegroundNotification(event: EventFields) {
   try { new Notification("QR Scan", { body: t("notificationForeground"), tag: `qr-scan-handoff:${event.id}`, renotify: false } as NotificationOptions); } catch { /* Inbox is the visible fallback. */ }
 }
 
-async function receiveHandoff(event: unknown) { if (!(event as EventFields | null | undefined)?.id) return; if (addEvent(event as EventFields)) showForegroundNotification(event as EventFields); await acknowledgeEvent((event as EventFields).id, (event as EventFields).expiresAt); }
-
-async function acknowledgeEvent(eventId: unknown, expiresAt: unknown = Date.now() + 10 * 60 * 1000) {
-  if (!state.credential || typeof eventId !== "string" || !eventId) return;
-  try {
-    await api(pairPath(state.credential.code, "ack"), { method: "POST", body: { eventId } });
-    const pending = state.pendingAcks.get(eventId); if (pending) window.clearTimeout(pending.timer); state.pendingAcks.delete(eventId);
-  } catch { scheduleAckRetry(eventId, expiresAt); }
+async function receiveHandoff(pair: PairIdentity, incoming: unknown) {
+  const event = incoming as EventFields | null | undefined;
+  if (!event?.id || !isActivePair(pair)) return;
+  if (addEvent(event)) showForegroundNotification(event);
+  await acknowledgeEvent(pair, event.id, event.expiresAt);
 }
 
-function scheduleAckRetry(eventId: unknown, expiresAt: unknown) {
-  if (!state.credential || state.pendingAcks.has(eventId)) return;
+async function acknowledgeEvent(pair: PairIdentity, eventId: unknown, expiresAt: unknown) {
+  if (!isActivePair(pair) || typeof eventId !== "string" || !eventId) return;
+  try {
+    await api(pairPath(pair.code, "ack"), { method: "POST", body: { eventId } });
+    if (!isActivePair(pair)) return;
+    const pending = state.pendingAcks.get(eventId); if (pending) window.clearTimeout(pending.timer); state.pendingAcks.delete(eventId);
+  } catch { scheduleAckRetry(pair, eventId, expiresAt); }
+}
+
+function scheduleAckRetry(pair: PairIdentity, eventId: string, expiresAt: unknown) {
+  if (!isActivePair(pair) || state.pendingAcks.has(eventId)) return;
   const expiresAtMs = typeof expiresAt === "number" && expiresAt > Date.now() ? expiresAt : Date.now() + 10 * 60 * 1000;
   const retry = () => {
-    const pending = state.pendingAcks.get(eventId); if (!pending || !state.credential) return;
+    const pending = state.pendingAcks.get(eventId); if (!pending || !isActivePair(pair)) return;
     if (Date.now() >= pending.expiresAt) return state.pendingAcks.delete(eventId);
-    pending.attempt += 1; void acknowledgeEvent(eventId, pending.expiresAt);
+    pending.attempt += 1; void acknowledgeEvent(pair, eventId, pending.expiresAt);
     if (state.pendingAcks.has(eventId)) pending.timer = window.setTimeout(retry, Math.min(30_000, 1_000 * 2 ** pending.attempt));
   };
   state.pendingAcks.set(eventId, { attempt: 0, expiresAt: expiresAtMs, timer: window.setTimeout(retry, 1_000) });
 }
 
 async function requestNotifications() {
-  if (!state.credential) return setNotificationStatusKey("notificationNeedPair", true);
+  const pair = activePair();
+  if (!pair) return setNotificationStatusKey("notificationNeedPair", true);
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) return setNotificationStatusKey("notificationUnsupported", true);
   const buttons = [$("#notification-button"), $("#settings-notification-button")];
   buttons.forEach((button) => { button.disabled = true; });
   setNotificationStatusKey("notificationPreparing");
   try {
     const permission = await Notification.requestPermission();
+    if (!isActivePair(pair)) return;
     const permissionState = notificationPermissionState(permission);
     if (!permissionState.continueSetup) return setNotificationStatusKey(permissionState.statusKey, permissionState.isError);
     const registration = await navigator.serviceWorker.register("/service-worker.js", { scope: "/" });
     const { publicKey } = await api("/api/v1/vapid-public-key") as { publicKey?: unknown };
     let subscription = await registration.pushManager.getSubscription();
+    if (!isActivePair(pair)) return;
     if (!subscription) subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: base64UrlToUint8Array(publicKey) });
-    await api(pairPath(state.credential.code, "push-subscriptions"), { method: "POST", body: { subscription: subscription.toJSON() } });
+    if (!isActivePair(pair)) return;
+    await api(pairPath(pair.code, "push-subscriptions"), { method: "POST", body: { subscription: subscription.toJSON() } });
+    if (!isActivePair(pair)) return;
     state.notification.enabled = true;
     state.notification.statusKey = "notificationReady";
     state.notification.status = "";
     state.notification.isError = false;
     renderNotificationControls();
-  } catch (error) { setNotificationStatus(messageFor(error), true); } finally { buttons.forEach((button) => { button.disabled = false; }); }
+  } catch (error) {
+    if (isActivePair(pair)) setNotificationStatus(messageFor(error), true);
+  } finally {
+    if (isActivePair(pair)) buttons.forEach((button) => { button.disabled = false; });
+  }
 }
 
-async function refreshWebPushStatus() {
+async function refreshWebPushStatus(pair = activePair()) {
+  if (!pair || !isActivePair(pair)) return;
   if (!("serviceWorker" in navigator) || !("PushManager" in window)) {
     state.notification.supported = false;
     state.notification.enabled = false;
@@ -382,15 +662,17 @@ async function refreshWebPushStatus() {
   }
   try {
     const registration = await navigator.serviceWorker.getRegistration("/");
+    if (!isActivePair(pair)) return;
     registration?.active?.postMessage({ type: "retry-handoff-acks" });
     const subscription = await registration?.pushManager.getSubscription();
+    if (!isActivePair(pair)) return;
     state.notification.supported = true;
     state.notification.enabled = Boolean(subscription && Notification.permission === "granted");
     state.notification.statusKey = state.notification.enabled ? "notificationReady" : "";
     state.notification.status = "";
     state.notification.isError = false;
     renderNotificationControls();
-  } catch { setNotificationStatusKey("notificationUnknown", true); }
+  } catch { if (isActivePair(pair)) setNotificationStatusKey("notificationUnknown", true); }
 }
 
 function receiveExtensionBridge(event: MessageEvent<unknown>) {
@@ -400,27 +682,133 @@ function receiveExtensionBridge(event: MessageEvent<unknown>) {
     state.extensionId = (event.data as { extensionId?: unknown }).extensionId; state.connectorError = ""; renderConnector(); return;
   }
   if ((event.data as { type?: unknown }).type === "connector-result") {
-    if ((event.data as { ok?: unknown }).ok) { state.connectorError = ""; $("#connector-description").textContent = t("connectorConnecting"); window.setTimeout(() => { void syncConnector(); }, 250); }
-    else { state.connectorError = extensionMessage((event.data as { error?: unknown }).error); renderConnector(); }
+    // Legacy results do not identify the pair. Use them only as a refresh hint.
+    const pair = activePair();
+    const request = state.connectorRequest;
+    if (pair) window.setTimeout(() => { void syncConnector(pair, request).catch(() => {}); }, 250);
   }
 }
 
-async function syncConnector() { if (!state.credential) return; const data = await api(pairPath(state.credential.code, "connector-status")) as { connector?: unknown }; state.connector = data.connector as ReceiverState["connector"]; renderConnector(); }
+async function syncConnector(pair = activePair(), request = state.connectorRequest) {
+  if (!pair || !isActivePair(pair) || state.connectorRequest !== request) return;
+  const sequence = ++state.connectorStatusSequence;
+  const data = await api(pairPath(pair.code, "connector-status")) as { connector?: ConnectorFields | null } | null;
+  if (!isActivePair(pair) || state.connectorRequest !== request) return;
+  const connector = data?.connector;
+  if (connector !== null && (typeof connector?.extensionId !== "string" || !/^[a-p]{32}$/.test(connector.extensionId))) return;
+  // A newer read only supersedes this result once it has returned a valid status.
+  if (sequence <= state.appliedConnectorStatusSequence) return;
+  state.appliedConnectorStatusSequence = sequence;
+  state.connector = connector;
+  if (state.connector) state.connectorError = "";
+  renderConnector();
+}
 async function connectExtension() {
-  if (!state.credential || !state.extensionId) return;
+  const pair = activePair();
+  if (!pair || typeof state.extensionId !== "string") return;
+  const extensionId = state.extensionId;
+  const request = ++state.connectorRequest;
+  const ownsRequest = () => isActivePair(pair) && state.connectorRequest === request;
   try {
     state.connectorError = "";
-    const link = await api(pairPath(state.credential.code, "connector-link"), { method: "POST", body: { extensionId: state.extensionId } }) as { token?: unknown };
-    window.postMessage({ source: "qr-scan-web", type: "connector-link", token: link.token, extensionId: state.extensionId }, location.origin);
-    $("#connector-description").textContent = t("connectorConnecting"); window.setTimeout(() => { void syncConnector(); }, 2_000);
-  } catch (error) { state.connectorError = extensionMessage(error instanceof Error ? error.message : "request_failed"); renderConnector(); }
+    const link = await api(pairPath(pair.code, "connector-link"), {
+      method: "POST", body: { extensionId, delivery: "chrome-runtime" }
+    }) as { token?: unknown; delivery?: unknown };
+    if (!ownsRequest()) return;
+    if (typeof link.token !== "string") throw new Error("request_failed");
+    const token = link.token;
+    $("#connector-description").textContent = t("connectorConnecting");
+    if ((link.delivery === "page-bridge" || link.delivery === undefined) && !token.startsWith("runtime.")) {
+      window.postMessage({ source: "qr-scan-web", type: "connector-link", token, extensionId }, location.origin);
+      window.setTimeout(() => {
+        if (!ownsRequest() || state.connector) return;
+        state.connectorError = t("connectorFailure");
+        renderConnector();
+        void syncConnector(pair, request).catch(() => {});
+      }, 5_000);
+      return;
+    }
+    const runtime = (globalThis as typeof globalThis & { chrome?: { runtime?: ExtensionRuntime } }).chrome?.runtime;
+    if (link.delivery !== "chrome-runtime" || !runtime?.sendMessage) throw new Error("request_failed");
+    await new Promise<void>((resolve, reject) => {
+      runtime.sendMessage(extensionId, { type: "connector.claim", token, extensionId }, (response) => {
+        const reply = response as { ok?: unknown; error?: unknown } | null | undefined;
+        if (runtime.lastError || reply?.ok !== true) reject(new Error(typeof reply?.error === "string" ? reply.error : "request_failed"));
+        else resolve();
+      });
+    });
+    if (ownsRequest()) await syncConnector(pair, request);
+  } catch (error) {
+    if (!ownsRequest()) return;
+    state.connectorError = extensionMessage(error instanceof Error ? error.message : "request_failed");
+    renderConnector();
+  }
 }
-async function disconnectExtension() { if (!state.credential || !state.connector?.extensionId) return; try { await api(pairPath(state.credential.code, "connector-disconnect"), { method: "POST", body: { extensionId: state.connector.extensionId } }); state.connector = null; renderConnector(); } catch (error) { setPairStatus(messageFor(error), true); } }
+async function disconnectExtension() {
+  const pair = activePair();
+  const extensionId = state.connector?.extensionId;
+  if (!pair || !extensionId) return;
+  const request = ++state.connectorRequest;
+  const ownsRequest = () => isActivePair(pair) && state.connectorRequest === request;
+  try {
+    await api(pairPath(pair.code, "connector-disconnect"), { method: "POST", body: { extensionId } });
+    if (!ownsRequest()) return;
+    state.connectorRequest++;
+    state.connector = null;
+    renderConnector();
+  } catch (error) {
+    if (ownsRequest()) setPairStatus(messageFor(error), true);
+  }
+}
 async function revokePair() {
-  if (!state.credential || state.credential.status !== "paired") return renderUnpaired(t("revokeNone"), true);
+  const pair = activePair();
+  if (!pair && state.revocationFeedback) {
+    showView("inbox");
+    $("#start-pairing").focus();
+    return;
+  }
+  if (!pair) return renderUnpaired(t("revokeNone"), true);
+  if (state.localRevocation?.awaitingResponse) return;
   if (!window.confirm(t("revokeConfirm"))) return;
-  try { await api(pairPath(state.credential.code, "revoke"), { method: "POST", body: {} }); renderUnpaired(t("revokeDone")); showView("inbox"); }
-  catch (error) { setNotificationStatus(messageFor(error), true); }
+  const request: LocalRevocation = { pair, awaitingResponse: true, unpairedEpoch: null };
+  state.localRevocation = request;
+  const ownsFeedback = () => request.unpairedEpoch === state.pairEpoch && state.revocationFeedback === "revokePending";
+  try {
+    const result = await api(pairPath(pair.code, "revoke"), { method: "POST", body: { attemptId: pair.receiverId } }) as { status?: unknown } | null;
+    if (result?.status !== "revoked") throw new Error(t("genericError"));
+    if (isActivePair(pair)) showRevocation("revokeDone");
+    else if (ownsFeedback()) renderRevocationFeedback("revokeDone");
+  } catch (error) {
+    if (isActivePair(pair)) setNotificationStatus(messageFor(error), true);
+    else if (ownsFeedback()) renderRevocationFeedback("revokeUnconfirmed");
+  } finally {
+    request.awaitingResponse = false;
+  }
+}
+
+function observeRevocation(message: string, retainSavedLink = false) {
+  const request = state.localRevocation;
+  if (!request || !isActivePair(request.pair)) return renderUnpaired(message, true, retainSavedLink);
+  showRevocation(request.awaitingResponse ? "revokePending" : "revokeUnconfirmed");
+  request.unpairedEpoch = state.pairEpoch;
+}
+
+function showRevocation(feedback: RevocationFeedback) {
+  renderUnpaired(t(feedback), feedback === "revokeUnconfirmed");
+  state.revocationFeedback = feedback;
+  showView("inbox");
+  $("#start-pairing").focus();
+}
+
+function renderRevocationFeedback(feedback: RevocationFeedback) {
+  state.revocationFeedback = feedback;
+  setUnpairedFeedback(t(feedback), feedback === "revokeUnconfirmed");
+}
+
+function setUnpairedFeedback(message: string, isError = false) {
+  const feedback = $("#inbox-description");
+  feedback.textContent = message;
+  feedback.classList.toggle("is-error", isError);
 }
 
 function setPairStatus(message: string, isError = false) { const target = $("#pair-status"); target.textContent = message; target.classList.toggle("is-error", isError); }
@@ -436,20 +824,36 @@ function renderNotificationControls() {
 function setNotificationStatusKey(statusKey: string, isError = false) { state.notification.statusKey = statusKey; state.notification.status = ""; state.notification.isError = isError; renderNotificationControls(); }
 function setNotificationStatus(message: string, isError = false) { state.notification.statusKey = ""; state.notification.status = message; state.notification.isError = isError; renderNotificationControls(); }
 function authHeaders() { return { "X-QR-Role": "web" }; }
-function loadCredential(): unknown {
+function pairingHeaders(attemptId: string) { return { ...authHeaders(), "X-QR-Pair-Attempt": attemptId }; }
+function readSavedCredential(storage: Storage): CredentialFields | null {
   try {
-    const credential: unknown = JSON.parse(localStorage.getItem(key) ?? sessionStorage.getItem(key) ?? "null");
-    if (!credential || typeof credential !== "object" || !isCanonicalPairCode((credential as CredentialFields).code)) throw new Error("Invalid stored credential");
-    return credential;
-  } catch { localStorage.removeItem(key); sessionStorage.removeItem(key); return null; }
+    const credential = JSON.parse(storage.getItem(key) ?? "null") as CredentialFields | null;
+    return isCanonicalPairCode(credential?.code)
+      && typeof credential.receiverId === "string" && credential.receiverId.length > 0 ? credential : null;
+  } catch { return null; }
 }
+function loadCredential() { return readSavedCredential(localStorage) ?? readSavedCredential(sessionStorage); }
 function defaultLocale() { const locale = navigator.language.toLowerCase(); return locale === "en" || locale.startsWith("en-") ? "en" : "ja"; }
 function loadPreferences(): Preferences { try { const value = JSON.parse(localStorage.getItem(preferencesKey) ?? "{}") as { theme?: unknown; locale?: unknown }; return { theme: ["system", "light", "dark"].includes(value.theme as string) ? value.theme as Theme : "system", locale: ["ja", "en"].includes(value.locale as string) ? value.locale as Locale : defaultLocale() }; } catch { return { theme: "system", locale: defaultLocale() }; } }
 function browserLabel() { return navigator.userAgent.includes("Mac") ? (state.preferences.locale === "ja" ? "Mac のブラウザ" : "Mac browser") : (state.preferences.locale === "ja" ? "このブラウザ" : "This browser"); }
 function formatPairCode(code: unknown) { return typeof code === "string" && code.length === 8 ? `${code.slice(0, 4)}-${code.slice(4)}` : code; }
 function remainingTime(expiresAt: unknown) { const seconds = Math.max(0, Math.ceil((new Date(expiresAt as string | number).getTime() - Date.now()) / 1000)); return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
 function base64UrlToUint8Array(value: unknown) { const padded = (value as string) + "=".repeat((4 - (value as { length: number }).length % 4) % 4); const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from(binary, (character) => character.charCodeAt(0)); }
-async function api(path: string, options: ApiOptions = {}): Promise<unknown> { const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined }); const data: unknown = await response.json().catch(() => ({})); if (!response.ok) throw new Error(apiMessage((data as { error?: unknown }).error) as string); return data; }
+async function api(path: string, options: ApiOptions = {}): Promise<unknown> {
+  const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined });
+  const data: unknown = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const failure = data as { error?: unknown; siteKey?: unknown } | null;
+    const code = failure?.error;
+    const siteKey = typeof failure?.siteKey === "string" && failure.siteKey.length <= 128 ? failure.siteKey : undefined;
+    const message = code === "pair_invitation_required" ? t("pairInvitationInvalid")
+      : code === "pairing_proof_required" ? t("pairVerificationFailed") : apiMessage(code) as string;
+    throw Object.assign(new Error(message), {
+      status: response.status, code, siteKey,
+    });
+  }
+  return data;
+}
 function apiMessage(code: unknown): unknown { return ({ rate_limited: t("rateLimited"), expired: t("expired"), unauthorized: t("unauthorized"), already_claimed: t("alreadyClaimed"), push_unavailable: t("pushUnavailable"), invalid_subscription: t("invalidSubscription"), link_expired: t("linkExpired") })[code as "rate_limited" | "expired" | "unauthorized" | "already_claimed" | "push_unavailable" | "invalid_subscription" | "link_expired"] ?? t("genericError"); }
 function extensionMessage(code: unknown): unknown { return ({ link_expired: t("linkExpired"), push_unavailable: t("notificationUnsupported"), request_failed: t("connectorFailure") })[code as "link_expired" | "push_unavailable" | "request_failed"] ?? t("connectorFailure"); }
 function messageFor(error: unknown) { return error instanceof Error ? error.message : t("genericError"); }

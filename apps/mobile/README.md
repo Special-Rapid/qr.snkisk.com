@@ -18,11 +18,14 @@ Scan the displayed QR code with Expo Go to run on a physical iOS or Android devi
 
 <a id="easビルド"></a>
 
-`eas.json` provides development, preview, and production profiles. After logging into Expo, build with:
+Install the locked EAS CLI from `apps/mobile` before signing in to Expo. Use the local binary for the release commands.
 
 ```sh
-npx eas-cli@latest build --platform ios --profile production
-npx eas-cli@latest build --platform android --profile production
+npm --prefix release-tools ci --include=dev
+./release-tools/node_modules/.bin/eas --version
+./release-tools/node_modules/.bin/eas login
+./release-tools/node_modules/.bin/eas build --platform ios --profile production
+./release-tools/node_modules/.bin/eas build --platform android --profile production
 ```
 
 Configure initial EAS project initialization, Apple Developer and Google Play Console credentials, and store submission information through user-owned accounts.
@@ -47,12 +50,12 @@ This config undergoes strict `checkJs` / `noEmit` checking with `tsconfig.eslint
 
 <a id="契約テストの型検査"></a>
 
-The three existing `test/*.test.mts` tests are included in strict checking through `tsconfig.test.json`. The Node type environment is separate from the app's Expo configuration. Paths to fixed repository files are represented as strings, preserving the existing 10 regression cases and assertions. Run `npm run check` with Node.js 22.18 or later. These source-contract tests are separate from acceptance checks for physical-device cameras, Share Sheet, Control Center, and Quick Settings.
+The `test/*.test.mts` tests are included in strict checking through `tsconfig.test.json`. The Node type environment is separate from the app's Expo configuration. Paths to fixed repository files are represented as strings. Run `npm run check` with Node.js 22.18 or later. These source-contract tests are separate from acceptance checks for physical-device cameras, Share Sheet, Control Center, and Quick Settings.
 
 ## Dependency security compatibility patches
 
 <a id="依存セキュリティ互換patch"></a>
 
-Retain SDK57's Expo Router and `query-string@7.1.3`, using the ESM default from `decode-uri-component@0.5.0` through synchronous CJS. Valid percent encoding uses the native decoder without a length limit. Recovery of malformed encoding first converts plus signs to spaces and passes the entire component upstream; malformed components longer than 65,536 characters are rejected with `URIError`. This contract applies per query value or fragment, not as an input-length limit for the entire Router.
+Retain SDK57's Expo Router and `query-string@7.1.3`, using the ESM default from `decode-uri-component@0.5.1` through synchronous CJS. Valid percent encoding uses the native decoder without a length limit. Recovery of malformed encoding first converts plus signs to spaces and passes the entire component upstream; malformed components longer than 65,536 characters are rejected with `URIError`. This contract applies per query value or fragment, not as an input-length limit for the entire Router.
 
-The RSA DigestAlgorithm tightening in `node-forge@1.4.0` and the container-depth limit of 128 in `braces@3.0.3` are also applied through [hash-pinned patches](scripts/security-patches/README.md). The `npm ci` postinstall step and regression tests are required. Version warnings for the two issues without official fixes remain; do not confuse runtime remediation with clearing those warnings. This does not include Android physical-device or Store distribution verification.
+`node-forge@1.4.4` includes upstream RSA DigestInfo validation; the former 1.4.0 backport is no longer applied. The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.

@@ -1,0 +1,44 @@
+{
+  "package": "@expo/log-box",
+  "version": "57.0.5",
+  "description": "Use the Android WebView default rather than requesting WebView debugging from LogBox. Older debuggable WebView builds may require explicit opt-in outside this dependency.",
+  "files": [
+    {
+      "file": "android/src/main/expo/modules/logbox/ExpoLogBoxWebViewWrapper.kt",
+      "before": "3994d917158506986ae44703b1f013eb358d4ff100dd25f836f17b271fcd2936",
+      "after": "a0a1c83e77849fd856da7134e4d7707db9a8198f2e03e49dd3a1f6ba6684ebc8",
+      "replacements": [
+        {
+          "from": "import android.webkit.WebView\nimport android.webkit.WebView.setWebContentsDebuggingEnabled\nimport android.webkit.WebViewClient\n",
+          "to": "import android.webkit.WebView\nimport android.webkit.WebViewClient\n",
+          "count": 1
+        },
+        {
+          "from": "    setWebContentsDebuggingEnabled(true)\n",
+          "to": "    // Let Android WebView apply its build-dependent debugging default.\n",
+          "count": 1
+        }
+      ],
+      "previousPatch": {
+        "before": "06d6197aa73456a2285433e3d532b94a38be99313aa18c355798087250585a6a",
+        "replacements": [
+          {
+            "from": "import android.app.Activity\nimport android.content.pm.ApplicationInfo\n",
+            "to": "import android.app.Activity\n",
+            "count": 1
+          },
+          {
+            "from": "import android.webkit.WebView\nimport android.webkit.WebView.setWebContentsDebuggingEnabled\nimport android.webkit.WebViewClient\n",
+            "to": "import android.webkit.WebView\nimport android.webkit.WebViewClient\n",
+            "count": 1
+          },
+          {
+            "from": "    if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {\n      setWebContentsDebuggingEnabled(true)\n    }\n",
+            "to": "    // Let Android WebView apply its build-dependent debugging default.\n",
+            "count": 1
+          }
+        ]
+      }
+    }
+  ]
+}
