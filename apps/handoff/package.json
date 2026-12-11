@@ -34,5 +34,6 @@
     "@cloudflare/vitest-plugin": {
       "zod@4.6.5": "4.6.6"
     }
-  }
+  },
+  "license": "MIT"
 }
