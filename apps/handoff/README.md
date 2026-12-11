@@ -1,8 +1,10 @@
 # QR Handoff Worker
 
-`qr-handoff` は、スマホで読み取ったQRコード・バーコードの値を、ペアリング済みPCのWeb受信箱へ渡すCloudflare Workerです。
+`qr-handoff` is a Cloudflare Worker that delivers QR code and barcode values scanned on a phone to the Web inbox on a paired PC.
 
-## ローカル確認
+## Local checks
+
+<a id="ローカル確認"></a>
 
 ```sh
 npm install
@@ -11,36 +13,120 @@ npm run check
 npm run dev -- --local
 ```
 
-ブラウザは `http://localhost:8787` を開きます。ローカルHTTPではCookieの`Secure`属性を外しますが、本番HTTPSでは必ず`HttpOnly; Secure; SameSite=Strict`になります。
+Open `http://localhost:8787` in a browser. Local HTTP omits the cookie's `Secure` attribute, while production HTTPS always uses `HttpOnly; Secure; SameSite=Strict`.
 
-## 本番に必要なCloudflare設定
+## Required production Cloudflare settings
 
-- Worker名: `qr-handoff`
+<a id="本番に必要なcloudflare設定"></a>
+
+- Worker name: `qr-handoff`
 - D1 binding: `DB`
 - D1 ID: `47ec50ec-4820-4bb1-b4fb-dbcba5407978`
-- D1名: `qr-handoff-prod` を前提にしています。Dashboardで異なる名前なら、デプロイ前に `wrangler.jsonc` を修正してください。
+- D1 name: assumed to be `qr-handoff-prod`. If the Dashboard shows a different name, update `wrangler.jsonc` before deployment.
 - Durable Object binding: `PAIR_DO` (`PairingRoom`)
 
-本番マイグレーションとWorkerデプロイは、必ず次の順で実行します。
+Always apply production migrations and deploy the Worker in the following order:
 
 ```sh
 npm run deploy:production
 ```
 
-`main` のみがこのコマンドを実行するWorkers Builds構成にします。非本番ブランチは本番D1へマイグレーションを適用してはいけません。
+Configure Workers Builds so only `main` runs this command. Non-production branches must not apply migrations to production D1.
 
-## DNSと通知
+### Pair admission recovery
 
-`qr.snkisk.com`には既存DNSレコードがあるため、このリポジトリはCustom Domainをまだ設定しません。最初のデプロイ後に現在のDNSの用途を確認してから接続します。
+D1 retains a pending room initialization until the matching Durable Object receipt has been settled. The scheduled Worker retries the durable record without requiring the browser or phone to keep polling. It claims at most eight records per sweep, matches the slot generation and both receiver IDs, and leaves unresolved records available for a later retry. When `PAIR_ADMISSION_PROTOTYPE` is off, the scheduled handler does not query D1. Before deploying a schedule, verify the production trigger list so an existing trigger is not replaced unexpectedly. Verify scheduled recovery in the target environment before enabling admission.
 
-開いたWeb受信箱にはDurable Object WebSocketで新着が届きます。タブを閉じた状態でも届くWeb Pushは、VAPID鍵をCloudflare secretとして登録してから追加します。秘密鍵やトークンはGitへ入れません。
+## DNS and notifications
 
-Webの編集元は [web/README.md](web/README.md) のTypeScriptです。`notification-state.ts`・`app.ts`・`service-worker.ts` を編集し、`npm run build:web` はstrict型検査後に同名の `public/*.js` を生成します。型エラー時は該当projectのemitを拒否します。test前とWranglerのcustom buildからも呼びます。配布JSは生成物として扱い、既存の配布URL・表示・操作・状態判定・public assetsを保持します。custom buildの設定は [Cloudflare公式仕様](https://developers.cloudflare.com/workers/wrangler/configuration/#custom-builds) と使用中のWrangler schemaで確認しています。
+<a id="dnsと通知"></a>
 
-通知状態とWeb受信箱の既存テストは `test/notification-state.test.ts` と `test/web-receiver.test.ts` をstrict型検査します。`test/web-receiver-fixtures.d.ts` は固定service-workerを評価する代替Cache・Fetch・通知イベントの使用範囲だけで、実ブラウザーAPIの完全実装や製品入力検証ではありません。`test/notification-state-contract.d.ts` は配布 `public/notification-state.js` を読むテスト用のexport契約で、無視される追加引数も既存どおり扱います。実装の編集元は前述の `web/notification-state.ts` です。
+`qr.snkisk.com` already has DNS records, so this repository does not configure a Custom Domain yet. Check the current use of DNS after the first deployment before connecting it.
 
-## 受信画面のURL境界
+An open Web inbox receives new items over a Durable Object WebSocket. To enable Web Push while the tab is closed, configure `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT` in Cloudflare. Store the private key as a Cloudflare secret. Never commit private keys or tokens to Git.
 
-保存済みcredentialと応答中の連携コードは、API/WebSocketのURLを作る直前に大文字8文字のcanonical alphabetで検証する。人の入力用の正規化をここで使わず、不正なpathを別の有効コードへ解釈しない。API呼出しも既知の同一origin pathだけを許可する。受信イベントの「開く」は絶対HTTP/HTTPS URLを検証・正規化し、その文字列をクリック時まで保持する。確認フレーズは既存30語から棄却法で均等に選ぶ。これらはWorker側の権限確認・相互確認・期限・失効処理を置き換えない。
+Web Push opens the receiver inbox. Each receiver can register up to four browser Push channels. The Worker also checks the provider before using an existing subscription. Each pairing retains up to 64 pending and 256 total unexpired deliveries, subject to a 1 MiB queue budget. Public API POST bodies are limited to 32 KiB.
 
-連携コードの作成・再作成中は即座に待機状態を表示し、両入口を無効にして重複起動を防ぐ。待機中の言語・テーマ切替でも状態を保ち、成功・失敗のどちらでも操作可能な状態へ戻す。
+Production uses `CONNECTOR_RUNTIME_V2="disabled"` before the official extension release. The Worker rejects extension connections and deliveries in this mode while retaining mobile-to-Web handoff, Web Push and acknowledgement. The Web receiver can still check connector status and receives an empty result. Confirmations that D1 definitively rejects respect a persisted cooldown before another manual attempt. The original pairing expiry still applies.
+
+After distributing the compatible Chrome extension and verifying its published ID, configure `APPROVED_CHROME_EXTENSION_ID` and set `CONNECTOR_RUNTIME_V2` to `"true"` in a separate deployment. This selects direct runtime delivery for the approved extension and rejects legacy links. A missing or invalid ID leaves extension connections disabled. Roll back to `"disabled"` to stop extension connections again.
+
+Edit the Web TypeScript sources described in [web/README.md](web/README.md). Edit `notification-state.ts`, `app.ts`, and `service-worker.ts`; `npm run build:web` performs strict type checking and then generates the matching `public/*.js` files. Type errors prevent the affected project's emit. Tests and Wrangler's custom build also invoke this command. Treat distributed JS as generated output, preserving existing distribution URLs, appearance, interactions, state decisions, and public assets. The custom build configuration is checked against the [official Cloudflare specification](https://developers.cloudflare.com/workers/wrangler/configuration/#custom-builds) and the schema of the Wrangler version in use.
+
+The existing notification-state and Web inbox tests in `test/notification-state.test.ts` and `test/web-receiver.test.ts` undergo strict type checking. `test/web-receiver-fixtures.d.ts` covers only the substitute Cache, Fetch, and notification events used to evaluate the fixed service worker; it is neither a complete browser API implementation nor product input validation. `test/notification-state-contract.d.ts` declares test exports for reading distributed `public/notification-state.js` and preserves handling of ignored extra arguments. The implementation source remains `web/notification-state.ts` above.
+
+## Receiver URL boundaries
+
+<a id="受信画面のurl境界"></a>
+
+Immediately before constructing API/WebSocket URLs, validate stored credentials and link codes in responses against the canonical eight-character uppercase alphabet. Do not apply normalization intended for human input here or reinterpret an invalid path as another valid code. API calls allow only known same-origin paths. The received event's Open action validates and normalizes an absolute HTTP/HTTPS URL and retains that string until the click. Confirmation phrases use rejection sampling to choose uniformly from the existing 30 words. These checks do not replace the Worker's authorization, mutual confirmation, expiration, or revocation.
+
+Creating or recreating a link code immediately shows a pending state and disables both entry points to prevent duplicate activation. Language and theme changes preserve that pending state. Both success and failure restore the controls.
+
+## Pairing storage limits
+
+D1 counts retained pairing and receiver rows, including revoked rows. Migration 0004 seeds both counts from the existing database and seeds capacity for 2,048 pairings and 4,096 receivers. The database counts both confirmation paths. Set both rows' `enforced` flags together only after the compatible Worker is deployed and the recorded counts match the actual counts with available capacity. To return to counting only, set both flags to zero; reverting the Worker alone does not remove database triggers. A failed allocation rolls back the complete confirmation batch; existing pairings, credentials, and delivery are preserved. Repeating confirmation of the same committed pairing consumes no additional capacity. Only deleting a row releases its corresponding capacity. Operational checks compare the budget counts with the actual table counts and watch for rejections. Do not use `INSERT OR REPLACE` for these tables.
+
+Expired mobile enrollment cleanup is a separate rollout. Users with active or pending links are kept. Existing unused enrollments stay valid until a compatible app with a re-enrollment path has been distributed.
+
+### Historical pairing rooms
+
+Inventory old rooms through the Cloudflare namespace API and inspect bounded batches through the Access-protected retention endpoint. Its response contains counts. Storage contents, credentials, and room identifiers stay out of the response. Inspection leaves storage and connections untouched. A room with conflicting D1 records, unknown data, or ongoing work stays in place.
+
+The read-only `diagnose` mode reports exact D1 matches with the existing room generation separately from pending, uncertain, busy, or unrecognized rooms. Treat classification as an observation of each batch. Resolve incomplete states before recording a writer drain.
+
+The cleanup operation for event-only storage first checks the D1 admission and reference snapshot. Run it after closing legacy claims and checking deployment convergence. Disable new admission and ensure there are no pending reservations or initializations for the duration of the bounded cleanup. Existing links continue to use their established records. The room transaction checks that the event key is still its only key, has no live events, and has no alarm or connection. It deletes only that key. Repeating the operation after completion returns an empty room. Reopen admission after verifying the aggregate result.
+
+The unlinked-session cleanup follows the same admission procedure. It requires the exact unconfirmed Web generation, no mobile claim, the full session retention window elapsed, an empty event queue, and no D1 reference. The room rechecks the generation in its transaction before removing the session and empty queue keys. Treat nonempty event records, incomplete confirmations or revocations, and an active D1 reference with inconsistent room state as separate observations.
+
+For a historical claim with two explicitly unconfirmed devices, use `cleanup-expired-claim` only for rooms reported as `expired_abandoned_claim` after the current Worker is fully deployed. This mode also requires the full retention window, no alarm or outstanding pairing work, no D1 reference or registered mobile identity, and either no queue or an empty queue. Keep admission paused throughout the cleanup. Restore it afterward, confirm existing links remain present, and run diagnosis again. For other expired claims, diagnosis reports the first reason for retention in this order: mobile registration, scheduled alarm, retention window, peer confirmation, known nonempty event queue, or unrecognized storage. Diagnosis only reports counts and leaves these rooms untouched.
+
+Recovery requires reserved admission, enforced invitations, closed legacy claims, and a recorded legacy writer drain. Inspect every namespace API page while the drain marker is unset. Verify that older Worker deployments and pending legacy confirmations have converged before recording the drain. The room verifies the exact expired generation again in its storage transaction before restoring a missing alarm. The existing alarm owns reclamation and checks the live generation before deleting temporary storage. Retry the same batch after an uncertain request. An existing alarm, changed generation, or unavailable store prevents a new schedule. Read back the resulting storage counts before recording completion.
+
+The mobile device list includes each link’s attempt ID. Current clients send that ID when disconnecting a link. The Worker checks an ID when supplied, and accepts older clients that omit it. If a room no longer holds a session, an authenticated request can check the matching, fully settled revocation in D1.
+
+### Retired pair collection
+
+Apply migration 0007 before deploying the Worker. It creates a receipt table and a retry marker without changing the state of existing links. Collection starts disabled. Existing revoked pairs become eligible after 30 days. The Worker checks the exact room generation and waits for its connections to close. D1 removes eligible rows in one transaction and keeps a terminal receipt for up to seven days. The receipt table holds at most 2,048 rows. A full receipt table delays collection. Mobile registrations are preserved.
+
+Before activation, verify that the compatible app has been distributed, required-update control is proven, and older Worker and Durable Object deployments have converged. Keep reserved admission enabled. Enable `PAIR_REQUIRE_ATTEMPT_ID` first and check ordinary confirmation and disconnect flows before enabling `PAIR_COLLECTION_ENABLED`. To pause collection, remove `PAIR_COLLECTION_ENABLED` and retain attempt-ID enforcement. Both allocation routes keep a code unavailable while its receipt remains.
+
+### Unlinked mobile enrollments
+
+Migration 0008 records when a phone lost its last PC link. The pairing transaction clears that timestamp when a phone links to any PC. Removing an old PC link from storage does not remove the timestamp. The migration does not expire any registrations.
+
+Keep the D1 enrollment policy disabled until the compatible app is distributed and its server-side release controls have been verified. After reserved admission is live, close legacy creation and claims in the D1 policy. Allow already claimed legacy connections to finish. Confirm from the live Durable Object inventory that no old pending or uncertain commit remains, including rooms whose normal retry alarms stopped. Record the successful verification in `legacy_drained_at` only after all earlier Worker versions have converged. Thereafter, legacy confirmation can read an already committed result but cannot write a new pairing. Keep both legacy cutover values when pausing expiry. An incomplete or unavailable inventory keeps expiry disabled.
+
+The enrollment must be unlinked for 30 days and at least 30 days must have passed since the post-verification activation. Once the Worker flag and the D1 policy are both enabled, each scheduled run expires at most eight eligible registrations. The transaction preserves phones with a pairing, pending reservation, or retained reference. To suspend expiry, disable the policy. A phone whose registration already expired can re-enroll using a new PC code.
+
+## Web inbox connection budgets
+
+Live delivery uses an authenticated WebSocket. A D1 lease is required before the room accepts a socket. The atomic D1 insertion applies 512 deployment-wide, 4 per room and receiver, and 24 per source budgets. The source key is derived from the provider's connecting address (IPv6 grouped by /64); the Worker also applies the existing rate-window mechanism before contacting the room. The browser fetches queued events after disconnect and retries with bounded backoff and jitter.
+
+The one-minute Worker schedule starts retiring leases after 15 minutes and processes at most 24 at a time. It releases a lease when the matching socket is closed or absent after its pending admission has been invalidated. A closing socket still consumes capacity. Apply the lease schema before deploying the Worker. The first request, alarm, or message on an older room closes pre-budget sockets. Verify older room convergence separately before treating the numerical ceiling as covering pre-deployment connections.
+
+### Retire pre-budget connections
+
+Migration 0006 adds a resumable pass over the retained D1 pairing room IDs. After the lease-enforcing Worker is active and older versions have drained, enable `WEB_SOCKET_LEGACY_DRAIN`. Each scheduled tick checks at most eight known rooms. A room with an old socket still closing holds the cursor. A room with only leased or closed sockets can advance it. The pass does not remove pairing data or close leased sockets. Read `web_socket_legacy_rollout.completed` to confirm that the known D1 room pass finished. Disable the setting to pause the pass.
+
+## Mobile release policy administration
+
+The policy API at `/api/admin/mobile-release-policy` serves the operator on the configured HTTPS origin. Attach a dedicated Cloudflare Access application to the administrative path. The Worker verifies the application token against `MOBILE_RELEASE_ACCESS_ISSUER` and `MOBILE_RELEASE_ACCESS_AUDIENCE`, then checks its subject against `MOBILE_RELEASE_ACCESS_OPERATOR`. Set `MOBILE_RELEASE_ADMIN_ORIGIN` to the HTTPS origin that serves the administration path. Keep the public inbox and its WebSocket outside the Access application.
+
+Open the same path in a browser for the operator console. It reports the effective enforcement state separately from the saved policy and shows the latest ten audit entries. The console previews a change before publishing it, keeps the operation identifier for an uncertain retry, and requires a fresh review after a revision conflict. Both the console and API accept normal or maintenance policies. Required-update publication remains unavailable until the Worker can verify mobile release identity.
+
+A confirmed same-origin update includes the expected revision, an operation ID, a reason, and the desired mode and expiry. An update policy also supplies a release minimum or an explicit null for each platform. The policy store publishes the new revision and its audit entry in one insert. If another update committed first, the caller reloads before confirming new settings. A retry of the same operation returns its original revision. Rollback publishes a new revision with the intended earlier settings.
+
+The mobile policy guard stays off until a normal policy is initialized and the mobile clients and verified release identity are ready. With the guard enabled, the app can read the current decision at `/api/v1/mobile/release-policy` without an enrollment. A maintenance decision pauses mobile pairing, device management, handoff submission and receipt checks. Browser receivers can still read already accepted handoffs and manage their existing links. A handoff accepted before a revision changes stays available for browser retrieval. Its socket and push notifications stop when the accepted revision is no longer current. Cleanup and in-flight pairing reconciliation continue so that recorded work converges.
+
+## Operator-issued pairing invitations
+
+New PC admissions use a bounded pool of expiring, single-use invitations when invitation enforcement is enabled. D1 is authoritative. Allocation must consume the invitation and reserve one exact generation in the same write. A failed or rolled-back allocation leaves the invitation available. An uncertain outcome must not silently issue another invitation. Reconcile or wait for the bounded reservation to expire before offering a replacement.
+
+Activate only after older pending reservations have settled. Established pair credentials continue to authenticate inbox and disconnection operations. If activation cannot proceed, suspend new admission while preserving existing pairs. Invitation enforcement does not add an app release credential or change the signed release identity policy.
+
+Apply migration 0010 before deploying the Worker that reads the new policy. The migration preallocates 64 invitation rows. A row stays allocated for its 15-minute window even when consumed or revoked, so retrying the issuing operation cannot disclose or recreate the same invitation during that window. Only the digest is stored. The authenticated issuing response displays the invitation once and uses `Cache-Control: no-store`.
+
+Protect `/api/admin/pair-invitations` with the same Cloudflare Access operator settings as the mobile policy console, leaving public pairing and the inbox outside that application. Confirm the application covers the invitation path, verify the allowed operator and rejected unauthenticated request, and issue a test invitation while enforcement remains off.
+
+Before switching `pair_invitation_policy.required` to 1, suspend new pairing, allow outstanding reservations to settle, and verify the bounded admission path is active. The required-mode D1 triggers reject reservations without available invitations and reject newly established pairs without the exact invited reservation. Check a normal invitation, expiry, duplicate use, and an already-established pair before resuming general issuance. If the invitation workflow fails, keep new pairing paused until the cause is resolved.

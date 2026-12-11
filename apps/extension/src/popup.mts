@@ -1,6 +1,6 @@
 import QRCode from "qrcode/lib/browser.js";
 import { currentWebUrlFromTab } from "./current-url.ts";
-import { decodeImageSource, type DecodedQr } from "./qr-decoder.ts";
+import { decodeImageFile, decodeImageSource, type DecodedQr } from "./qr-decoder.ts";
 import { toSafeHttpUrl } from "./safe-url.ts";
 
 type Theme = "system" | "light" | "dark";
@@ -282,7 +282,7 @@ async function scanSelectedImage(event: Event) {
   if (!file) return;
   setBusy(true, "scanImageBusy");
   try {
-    showDecoded(await decodeImageSource(await readFile(file)));
+    showDecoded(await decodeImageFile(file));
   } catch {
     showError("imageReadError");
   } finally {
@@ -348,15 +348,6 @@ function createResultItem(result: DecodedQr) {
   actions.append(copy);
   item.append(value, actions);
   return item;
-}
-
-function readFile(file: File): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result as string);
-    reader.onerror = () => reject(new Error("image_read_failed"));
-    reader.readAsDataURL(file);
-  });
 }
 
 function setStatus(key: CopyKey, tone: StatusTone = "", values: Substitutions = {}) {

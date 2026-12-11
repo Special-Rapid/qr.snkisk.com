@@ -9,7 +9,7 @@
     <link rel="canonical" href="https://qr.snkisk.com/">
     <link rel="alternate" type="text/plain" title="QR Scan site guide" href="https://qr.snkisk.com/llms.txt">
     <link rel="icon" type="image/png" href="https://images.snkisk.com/QRCodeExtension/5da0d8c6-eee4-47a8-9ddb-00dbc048703a.png">
-    <link rel="stylesheet" href="/app.css?v=20260906-responsive">
+    <link rel="stylesheet" href="/app.css?v=pairing-invitation">
   </head>
   <body>
     <div class="app-shell">
@@ -32,12 +32,12 @@
             <div class="progress-labels" aria-hidden="true"><span data-i18n="stepPrepare">PCを準備</span><span data-i18n="stepCode">コード入力</span><span data-i18n="stepConfirm">両方で確認</span><span data-i18n="stepReady">受信開始</span></div>
             <p class="eyebrow" data-i18n="setupEyebrow">PCを準備する</p>
             <h1 id="setup-title" data-i18n="setupTitle">このPCをセットアップ</h1>
-            <p class="page-copy" id="inbox-description" data-i18n="setupBody">スマホで読み取ったリンクや文字列を、このPCで受け取れます。</p>
+            <p class="page-copy" id="inbox-description" aria-live="polite" data-i18n="setupBody">スマホで読み取ったリンクや文字列を、このPCで受け取れます。</p>
             <div class="setup-card">
               <p class="card-kicker" data-i18n="setupCardKicker">最初のステップ</p>
               <h2 data-i18n="setupCardTitle">スマホを連携する</h2>
               <p data-i18n="setupCardBody">PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。</p>
-              <button id="start-pairing" class="primary-button" type="button" data-i18n="setupStart">スマホを連携する</button>
+              <button id="start-pairing" class="primary-button" type="button" aria-describedby="inbox-description" data-i18n="setupStart">スマホを連携する</button>
             </div>
           </section>
 
@@ -111,6 +111,24 @@
       </main>
     </div>
     <template id="event-template"><li class="event"><div class="event-main"><p class="event-kind"></p><strong class="event-host"></strong><code class="event-value"></code><time class="event-time"></time></div><div class="event-actions"><button class="copy-event quiet-button" type="button">コピー</button><button class="open-event primary-button" type="button">開く</button></div></li></template>
-    <script type="module" src="/app.js"></script>
+    <dialog id="pairing-invitation-dialog" aria-labelledby="pairing-invitation-title" aria-describedby="pairing-invitation-description">
+      <h2 id="pairing-invitation-title" data-i18n="pairInvitationTitle">新しいPCへの招待</h2>
+      <p id="pairing-invitation-description" data-i18n="pairInvitationBody">管理者から受け取った招待コードを入力してください。</p>
+      <form method="dialog">
+        <label for="pairing-invitation" data-i18n="pairInvitationLabel">招待コード</label>
+        <input id="pairing-invitation" type="password" required minlength="43" maxlength="43" autocomplete="off" spellcheck="false" autofocus>
+        <div class="pairing-invitation-actions">
+          <button type="submit" value="accept" class="primary-button" data-i18n="pairInvitationContinue">続ける</button>
+          <button type="submit" value="cancel" formnovalidate class="quiet-button" data-i18n="pairVerificationCancel">キャンセル</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="pairing-proof-dialog" aria-labelledby="pairing-proof-title" aria-describedby="pairing-proof-description">
+      <h2 id="pairing-proof-title" data-i18n="pairVerificationTitle">連携の確認</h2>
+      <p id="pairing-proof-description" data-i18n="pairVerificationBody">確認を完了すると、連携コードを作成します。</p>
+      <div id="pairing-proof-widget"></div>
+      <button id="pairing-proof-cancel" class="quiet-button" type="button" data-i18n="pairVerificationCancel" autofocus>キャンセル</button>
+    </dialog>
+    <script type="module" src="/app.js?v=pairing-invitation"></script>
   </body>
 </html>

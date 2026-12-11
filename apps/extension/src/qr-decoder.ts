@@ -10,6 +10,67 @@ export interface DecodedQr {
 
 const MAX_DIMENSION = 2048;
 const MAX_RESULTS = 20;
+const MAX_IMPORT_BYTES = 24 * 1024 * 1024;
+const MAX_IMPORT_PIXELS = 32_000_000;
+const MAX_IMPORT_DIMENSION = 8192;
+
+export async function decodeImageFile(file: File): Promise<DecodedQr[]> {
+  if (file.size === 0 || file.size > MAX_IMPORT_BYTES) throw new Error("image_size_unsupported");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const dimensions = imageDimensions(bytes);
+  if (!dimensions || dimensions.width < 1 || dimensions.height < 1
+    || dimensions.width > MAX_IMPORT_DIMENSION || dimensions.height > MAX_IMPORT_DIMENSION
+    || dimensions.width * dimensions.height > MAX_IMPORT_PIXELS) {
+    throw new Error("image_dimensions_unsupported");
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    return await decodeImageSource(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export function imageDimensions(bytes: Uint8Array): { width: number; height: number } | null {
+  const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const text = (offset: number, size: number) => String.fromCharCode(...bytes.subarray(offset, offset + size));
+  if (bytes.length >= 24 && data.getUint32(0) === 0x89504e47 && data.getUint32(4) === 0x0d0a1a0a && text(12, 4) === "IHDR") {
+    return { width: data.getUint32(16), height: data.getUint32(20) };
+  }
+  if (bytes.length >= 10 && (text(0, 6) === "GIF87a" || text(0, 6) === "GIF89a")) {
+    return { width: data.getUint16(6, true), height: data.getUint16(8, true) };
+  }
+  if (bytes.length >= 30 && text(0, 4) === "RIFF" && text(8, 4) === "WEBP") {
+    const chunk = text(12, 4);
+    if (chunk === "VP8X") {
+      const dimension = (offset: number) => 1 + (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16);
+      return { width: dimension(24), height: dimension(27) };
+    }
+    if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      return { width: data.getUint16(26, true) & 0x3fff, height: data.getUint16(28, true) & 0x3fff };
+    }
+    if (chunk === "VP8L" && bytes[20] === 0x2f) {
+      const bounds = data.getUint32(21, true);
+      return { width: 1 + (bounds & 0x3fff), height: 1 + ((bounds >> 14) & 0x3fff) };
+    }
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    for (let offset = 2; offset + 4 <= bytes.length;) {
+      if (bytes[offset++] !== 0xff) return null;
+      while (offset < bytes.length && bytes[offset] === 0xff) offset++;
+      const marker = bytes[offset++];
+      if (marker === 0xda || marker === 0xd9 || offset + 2 > bytes.length) return null;
+      const length = data.getUint16(offset);
+      if (length < 2 || offset + length > bytes.length) return null;
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        if (length < 8) return null;
+        return { width: data.getUint16(offset + 5), height: data.getUint16(offset + 3) };
+      }
+      offset += length;
+    }
+  }
+  return null;
+}
 
 export function decodeImageData(imageData: ImagePixels): DecodedQr[] {
   const results: DecodedQr[] = [];
