@@ -75,7 +75,12 @@ jobs:
       - name: Androidの管理Kotlinをcompile
         if: matrix.language == 'java-kotlin'
         working-directory: apps/mobile/android
-        run: ./gradlew :app:compileDebugKotlin --no-daemon --no-build-cache --rerun-tasks
+        run: |
+          set -- :app:compileDebugKotlin --no-daemon --no-build-cache --rerun-tasks
+          if [ "${RUNNER_DEBUG:-0}" = 1 ]; then
+            set -- "$@" --info
+          fi
+          ./gradlew "$@"
 
       - name: iOSの管理Swiftを署名不要でbuild
         if: matrix.language == 'swift'
