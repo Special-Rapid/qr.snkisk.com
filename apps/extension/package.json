@@ -7,6 +7,8 @@
   "scripts": {
     "build": "node scripts/build.mts",
     "test": "node --test test/*.test.mts",
+    "qa:browser": "node scripts/browser-qa.mts",
+    "qa:mobile": "node scripts/mobile-qa.mts",
     "check": "npm run typecheck && npm run build && npm test",
     "pretest": "node ../../tooling/prepare-build-assets.mjs",
     "typecheck": "tsc --noEmit",
@@ -21,6 +23,7 @@
   "devDependencies": {
     "@types/node": "22.20.5",
     "esbuild": "^0.25.0",
+    "playwright": "1.64.0",
     "pngjs": "^7.0.0",
     "typescript": "5.9.3"
   },
