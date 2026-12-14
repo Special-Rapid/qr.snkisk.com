@@ -6,17 +6,19 @@ interface WorkerEvents {
   activate: { waitUntil(promise: Promise<unknown>): void };
   notificationclick: { notification: { close(): void }; waitUntil(promise: Promise<unknown>): void };
 }
-interface WorkerScope {
+// This classic script is the sole source of tsconfig.worker.json. Extend only its
+// worker global, keeping the DOM window and other worker projects separate.
+interface WorkerGlobalScope {
   addEventListener<K extends keyof WorkerEvents>(type: K, listener: (event: WorkerEvents[K]) => void): void;
-  location: { origin: string };
-  registration: {
+  readonly registration: {
     showNotification(title: string, options: { body: string; tag: string; renotify: boolean; data: { inbox: string; code: string; eventId: string } }): Promise<void>;
     sync?: { register(tag: string): Promise<void> };
   };
-  clients: Pick<Clients, "openWindow">;
+  readonly clients: Pick<Clients, "openWindow">;
 }
-// 未検証のpropertyへの既存アクセスだけを投影する。実行時のboxing/例外は保持する。
-type PushFields = { eventId?: unknown; code?: unknown; expiresAt?: unknown } | null | undefined;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 type AckRecord = {
   eventId: string;
   code: string;
@@ -41,13 +43,16 @@ function queueAckWork<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
-(self as unknown as WorkerScope).addEventListener("push", (event) => {
+self.addEventListener("push", (event) => {
   event.waitUntil((async () => {
-    let data: PushFields = null;
-    try { data = (event.data?.json() ?? null) as PushFields; } catch { data = null; }
+    let data: Record<string, unknown> | null = null;
+    try {
+      const payload: unknown = event.data?.json();
+      if (isRecord(payload)) data = payload;
+    } catch { /* Malformed push data uses the existing generic notification. */ }
     const eventId = typeof data?.eventId === "string" && data.eventId ? data.eventId : crypto.randomUUID();
     const code = typeof data?.code === "string" ? data.code : "";
-    await (self as unknown as WorkerScope).registration.showNotification("QR Scan に届きました", {
+    await self.registration.showNotification("QR Scan に届きました", {
       body: "新しい読み取り結果があります。",
       tag: `qr-scan-handoff:${eventId}`,
       renotify: false,
@@ -57,7 +62,7 @@ function queueAckWork<T>(work: () => Promise<T>): Promise<T> {
   })());
 });
 
-(self as unknown as WorkerScope).addEventListener("sync", (event) => {
+self.addEventListener("sync", (event) => {
   if (event.tag !== ACK_SYNC_TAG) return;
   event.waitUntil(queueAckWork(async () => {
     if (await drainAcks(await caches.open(ACK_CACHE))) {
@@ -67,33 +72,37 @@ function queueAckWork<T>(work: () => Promise<T>): Promise<T> {
   }));
 });
 
-(self as unknown as WorkerScope).addEventListener("message", (event) => {
-  if ((event.data as { type?: unknown } | null | undefined)?.type === "retry-handoff-acks") {
+self.addEventListener("message", (event) => {
+  if (isRecord(event.data) && event.data.type === "retry-handoff-acks") {
     event.waitUntil(queueAckWork(async () => drainAcks(await caches.open(ACK_CACHE))));
   }
 });
 
-(self as unknown as WorkerScope).addEventListener("activate", (event) => {
+self.addEventListener("activate", (event) => {
   event.waitUntil(queueAckWork(async () => drainAcks(await caches.open(ACK_CACHE))));
 });
 
 async function queueAndDrainAck(code: string, eventId: string, pushExpiry: unknown) {
-  const cache = await caches.open(ACK_CACHE);
-  const key = new Request(new URL(`/__qr-scan-ack/${encodeURIComponent(code)}/${encodeURIComponent(eventId)}`, (self as unknown as WorkerScope).location.origin));
+  const key = new Request(new URL(`/__qr-scan-ack/${encodeURIComponent(code)}/${encodeURIComponent(eventId)}`, self.location.origin));
   const now = Date.now();
-  if (!await cache.match(key)) {
-    const hasExpiry = typeof pushExpiry === "number" && Number.isFinite(pushExpiry);
-    const expiresAt = hasExpiry ? Math.min(pushExpiry, now + ACK_MAX_AGE_MS) : now + LEGACY_ACK_MAX_AGE_MS;
-    if (expiresAt > now) {
+  const hasExpiry = typeof pushExpiry === "number" && Number.isFinite(pushExpiry);
+  const expiresAt = hasExpiry ? Math.min(pushExpiry, now + ACK_MAX_AGE_MS) : now + LEGACY_ACK_MAX_AGE_MS;
+  const record = { code, eventId, expiresAt, attempts: hasExpiry ? 0 : ACK_MAX_ATTEMPTS - 1, nextAttemptAt: now };
+
+  async function enqueue() {
+    const cache = await caches.open(ACK_CACHE);
+    if (!await cache.match(key) && expiresAt > Date.now()) {
       await trimAckCache(cache, ACK_MAX_RECORDS - 1);
-      await saveAck(cache, key, { code, eventId, expiresAt,
-        attempts: hasExpiry ? 0 : ACK_MAX_ATTEMPTS - 1,
-        nextAttemptAt: now });
+      await saveAck(cache, key, record);
     }
+    return cache;
   }
 
+  // Retry storage once inside the queue. A rejected write may already have
+  // committed, so look up the same key again before saving. Never replay a drain.
+  const cache = await enqueue().catch(enqueue);
   if (await drainAcks(cache)) {
-    try { await (self as unknown as WorkerScope).registration.sync?.register(ACK_SYNC_TAG); }
+    try { await self.registration.sync?.register(ACK_SYNC_TAG); }
     catch { /* Opening the inbox also retries pending records. */ }
   }
 }
@@ -115,6 +124,11 @@ async function drainAcks(cache: Cache): Promise<boolean> {
   for (const key of await trimAckCache(cache, ACK_MAX_RECORDS)) {
     const now = Date.now();
     const record = await readAck(cache, key, now);
+    // A cache or stream failure says nothing about the stored bytes.
+    if (record === undefined) {
+      pending = true;
+      continue;
+    }
     if (!record || record.expiresAt <= now || record.attempts >= ACK_MAX_ATTEMPTS) {
       await cache.delete(key);
       continue;
@@ -140,10 +154,20 @@ async function drainAcks(cache: Cache): Promise<boolean> {
   return pending;
 }
 
-async function readAck(cache: Cache, key: Request, now: number): Promise<AckRecord | null> {
-  const saved: unknown = await cache.match(key).then((response) => response?.json()).catch(() => null);
-  if (!saved || typeof saved !== "object") return null;
-  const fields = saved as Partial<AckRecord>;
+async function readAck(cache: Cache, key: Request, now: number): Promise<AckRecord | null | undefined> {
+  let text: string;
+  try {
+    const response = await cache.match(key);
+    if (!response) return null;
+    text = await response.text();
+  } catch {
+    return undefined;
+  }
+  let saved: unknown;
+  try { saved = JSON.parse(text); }
+  catch { return null; }
+  if (!isRecord(saved)) return null;
+  const fields = saved;
   if (typeof fields.code !== "string" || !fields.code || typeof fields.eventId !== "string" || !fields.eventId) return null;
   if (typeof fields.expiresAt === "number" && Number.isFinite(fields.expiresAt) &&
       typeof fields.attempts === "number" && Number.isInteger(fields.attempts) && fields.attempts >= 0 &&
@@ -182,8 +206,7 @@ async function deliverAck(record: AckRecord): Promise<boolean> {
   }
 }
 
-(self as unknown as WorkerScope).addEventListener("notificationclick", (event) => {
+self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  const worker = self as unknown as WorkerScope;
-  event.waitUntil(worker.clients.openWindow(new URL("/", worker.location.origin).href));
+  event.waitUntil(self.clients.openWindow(new URL("/", self.location.origin).href));
 });

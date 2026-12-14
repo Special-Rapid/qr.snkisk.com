@@ -4,6 +4,10 @@
 
 A Manifest V3 extension that handles the current Web page URL and QR codes on the page without a camera. See the [root README](../../README.md) for features and local setup.
 
+## Synthetic checks
+
+[Run the isolated browser and handoff checks](maestro/README.md) to test image imports, bridge readiness, acknowledgement delivery and the optional iOS simulator flow.
+
 ## Incremental TypeScript migration
 
 <a id="typescriptへの段階移行"></a>
