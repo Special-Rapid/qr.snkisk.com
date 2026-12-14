@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { withFixtureGlobals } from "./fixture-globals.mts";
 
 // 本物のDOM/Chrome型へ偽装せず、このテストが用意する部分fixtureを表す。
 interface NodeEventFixture { target: NodeFixture }
@@ -29,14 +30,6 @@ interface EnvironmentOptions {
   systemLanguage?: string;
   storageGet?: () => Promise<{ popup_preferences: unknown }>;
 }
-interface PopupGlobals {
-  chrome?: unknown;
-  document?: unknown;
-  Image?: unknown;
-  matchMedia?: unknown;
-  navigator?: unknown;
-}
-
 function createNode(): NodeFixture {
   return {
     attributes: new Map<string, string>(),
@@ -93,6 +86,8 @@ function createEnvironment({ captureVisibleTab, activeTab = { id: 71, windowId: 
   const languageEn = { ...createNode(), dataset: { preference: "language", value: "en" } };
   const preferenceButtons = [themeSystem, themeLight, themeDark, languageJa, languageEn];
   const themeColorMeta = createNode();
+  const dataset: Record<string, string> = {};
+  const style: Record<string, string> = {};
   const elements = new Map([
     ["#scan-page", scanPageButton],
     [".button-content", scanButtonContent],
@@ -143,7 +138,7 @@ function createEnvironment({ captureVisibleTab, activeTab = { id: 71, windowId: 
       storage: { local: { get: storageGet, async set(next: { popup_preferences: Record<string, unknown> }) { Object.assign(preferences, next.popup_preferences); } } }
     },
     document: {
-      documentElement: { lang: "ja", dataset: {} as Record<string, string>, style: {} as Record<string, string> },
+      documentElement: { lang: "ja", dataset, style },
       querySelector: (selector: string) => selector === 'meta[name="theme-color"]' ? themeColorMeta : elements.get(selector),
       querySelectorAll: (selector: string) => selector === "[data-preference]" ? preferenceButtons : [],
       createElement: (tag: string) => {
@@ -181,13 +176,9 @@ async function waitFor(predicate: () => boolean) {
   throw new Error("Timed out while waiting for popup state");
 }
 
-async function importPopup(environment: ReturnType<typeof createEnvironment>, suffix: string) {
-  const previous = { chrome: (globalThis as unknown as PopupGlobals).chrome, document: (globalThis as unknown as PopupGlobals).document, Image: (globalThis as unknown as PopupGlobals).Image, matchMedia: (globalThis as unknown as PopupGlobals).matchMedia, navigatorDescriptor: Object.getOwnPropertyDescriptor(globalThis, "navigator") };
-  (globalThis as unknown as PopupGlobals).chrome = environment.chrome;
-  (globalThis as unknown as PopupGlobals).document = environment.document;
-  (globalThis as unknown as PopupGlobals).matchMedia = environment.matchMedia;
-  Object.defineProperty(globalThis, "navigator", { configurable: true, value: environment.navigator });
-  (globalThis as unknown as PopupGlobals).Image = class {
+async function withPopup(environment: ReturnType<typeof createEnvironment>, suffix: string, run: () => Promise<void>) {
+  const { chrome, document, matchMedia, navigator } = environment;
+  class Image {
     naturalWidth = 1;
     naturalHeight = 1;
     declare source: string;
@@ -195,39 +186,50 @@ async function importPopup(environment: ReturnType<typeof createEnvironment>, su
 
     set src(value: string) {
       this.source = value;
-      queueMicrotask(() => this.onload!());
+      queueMicrotask(() => {
+        assert.ok(this.onload);
+        this.onload();
+      });
     }
-  };
-
-  try {
-    // NodeのimportはURLの文字列変換を受け付ける。型上のstring制約へ合わせ、URLの実体は保持する。
-    await import(new URL(`../src/popup.mts?popup-test=${suffix}`, import.meta.url) as unknown as string);
-    return previous;
-  } catch (error) {
-    Object.assign(globalThis, previous);
-    throw error;
   }
-}
 
-function restoreEnvironment(previous: Awaited<ReturnType<typeof importPopup>>) {
-  Object.assign(globalThis, { chrome: previous.chrome, document: previous.document, Image: previous.Image, matchMedia: previous.matchMedia });
-  if (previous.navigatorDescriptor) Object.defineProperty(globalThis, "navigator", previous.navigatorDescriptor);
-  else delete (globalThis as unknown as PopupGlobals).navigator;
+  await withFixtureGlobals({ chrome, document, matchMedia, navigator, Image }, async () => {
+    await import(new URL(`../src/popup.mts?popup-test=${suffix}`, import.meta.url).href);
+    await run();
+  });
 }
 
 async function withClipboard(writeText: (text: string) => Promise<void>, action: () => Promise<void>) {
-  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "navigator");
-  Object.defineProperty(globalThis, "navigator", {
-    configurable: true,
-    value: { clipboard: { writeText } }
-  });
-  try {
-    await action();
-  } finally {
-    if (descriptor) Object.defineProperty(globalThis, "navigator", descriptor);
-    else delete (globalThis as unknown as PopupGlobals).navigator;
-  }
+  await withFixtureGlobals({ navigator: { clipboard: { writeText } } }, action);
 }
+
+test("restores the original navigator and every popup global on a failed import", async () => {
+  const keys = ["chrome", "document", "matchMedia", "navigator", "Image", "navigatorDescriptor"];
+  const snapshot = () => keys.map(key => Object.getOwnPropertyDescriptor(globalThis, key));
+  const before = snapshot();
+  const failure = new Error("popup initialization failed");
+  const environment = createEnvironment({ captureVisibleTab: async () => "" });
+  environment.document.querySelector = () => { throw failure; };
+  await assert.rejects(withPopup(environment, "failed-import", async () => {
+    assert.fail("unexpected popup startup");
+  }), error => error === failure);
+  assert.deepEqual(snapshot(), before);
+});
+
+test("restores the active clipboard after a nested failure and restores the original at exit", async () => {
+  const snapshot = () => Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const before = snapshot();
+  const failure = new Error("copy rejected");
+  await withClipboard(async () => {}, async () => {
+    const outer = snapshot();
+    await assert.rejects(withClipboard(async () => {}, async () => {
+      assert.notDeepEqual(snapshot(), outer);
+      throw failure;
+    }), error => error === failure);
+    assert.deepEqual(snapshot(), outer);
+  });
+  assert.deepEqual(snapshot(), before);
+});
 
 test("automatically captures the active tab and replaces the loader when decoding completes", async () => {
   let capturedWindowId: number | undefined;
@@ -238,9 +240,7 @@ test("automatically captures the active tab and replaces the loader when decodin
       return new Promise<string>((resolve) => { finishCapture = resolve; });
     }
   });
-  const previous = await importPopup(environment, "success");
-
-  try {
+  await withPopup(environment, "success", async () => {
     assert.equal(environment.elements.scanPageButton.disabled, true);
     assert.equal(environment.elements.scanButtonContent.hidden, true);
     assert.equal(environment.elements.scanLoading.hidden, false);
@@ -250,9 +250,7 @@ test("automatically captures the active tab and replaces the loader when decodin
     assert.equal(environment.elements.scanButtonContent.hidden, false);
     assert.equal(environment.elements.scanLoading.hidden, true);
     assert.match(environment.elements.status.textContent, /QRコードが見つかりませんでした/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("reports a protected-page capture failure after automatic scanning", async () => {
@@ -261,15 +259,11 @@ test("reports a protected-page capture failure after automatic scanning", async 
       throw new Error("Cannot access contents of url");
     }
   });
-  const previous = await importPopup(environment, "protected-page");
-
-  try {
+  await withPopup(environment, "protected-page", async () => {
     await waitFor(() => environment.elements.scanPageButton.disabled === false);
     assert.equal(environment.elements.scanLoading.hidden, true);
     assert.match(environment.elements.status.textContent, /Chromeの保護ページ/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("renders the current normal Web URL as a QR code without changing page scanning", async () => {
@@ -277,9 +271,7 @@ test("renders the current normal Web URL as a QR code without changing page scan
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "current-url-ready");
-
-  try {
+  await withPopup(environment, "current-url-ready", async () => {
     await waitFor(() => environment.elements.currentUrlQr.hidden === false);
     assert.equal(environment.elements.currentUrlValue.textContent, "https://example.com/current-page");
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, false);
@@ -287,9 +279,7 @@ test("renders the current normal Web URL as a QR code without changing page scan
     assert.equal(environment.elements.downloadCurrentUrlPngButton.disabled, false);
     assert.equal(environment.elements.currentUrlQrFrame.dataset.state, "ready");
     assert.match(environment.elements.currentUrlStatus.textContent, /別の端末/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("makes browser-internal pages unavailable for current URL QR generation", async () => {
@@ -297,18 +287,14 @@ test("makes browser-internal pages unavailable for current URL QR generation", a
     activeTab: { id: 71, windowId: 17, url: "chrome://extensions" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "current-url-unsupported");
-
-  try {
+  await withPopup(environment, "current-url-unsupported", async () => {
     await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "unsupported");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, true);
     assert.equal(environment.elements.downloadCurrentUrlSvgButton.disabled, true);
     assert.equal(environment.elements.downloadCurrentUrlPngButton.disabled, true);
     assert.match(environment.elements.currentUrlStatus.textContent, /通常のWebページ/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("explains how to recover when the current tab cannot be read", async () => {
@@ -316,16 +302,12 @@ test("explains how to recover when the current tab cannot be read", async () => 
     captureVisibleTab: async () => "data:image/png;base64,AA==",
     queryActiveTab: async () => { throw new Error("tab_query_failed"); }
   });
-  const previous = await importPopup(environment, "current-url-error");
-
-  try {
+  await withPopup(environment, "current-url-error", async () => {
     await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "error");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, true);
     assert.match(environment.elements.currentUrlStatus.textContent, /もう一度ポップアップを開いて/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("keeps an oversized Web URL available to copy when it cannot fit in a QR code", async () => {
@@ -334,9 +316,7 @@ test("keeps an oversized Web URL available to copy when it cannot fit in a QR co
     activeTab: { id: 71, windowId: 17, url: oversizedUrl },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "current-url-too-large");
-
-  try {
+  await withPopup(environment, "current-url-too-large", async () => {
     await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "too-large");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.currentUrlUnavailable.hidden, false);
@@ -345,9 +325,7 @@ test("keeps an oversized Web URL available to copy when it cannot fit in a QR co
     assert.equal(environment.elements.downloadCurrentUrlSvgButton.disabled, true);
     assert.equal(environment.elements.downloadCurrentUrlPngButton.disabled, true);
     assert.match(environment.elements.currentUrlStatus.textContent, /容量を超え/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("copies the generated current URL and preserves it when copying fails", async () => {
@@ -355,9 +333,7 @@ test("copies the generated current URL and preserves it when copying fails", asy
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "current-url-copy");
-
-  try {
+  await withPopup(environment, "current-url-copy", async () => {
     await waitFor(() => environment.elements.currentUrlQr.hidden === false);
     let copiedValue = "";
     await withClipboard(async (value) => { copiedValue = value; }, async () => {
@@ -371,9 +347,7 @@ test("copies the generated current URL and preserves it when copying fails", asy
     });
     assert.equal(environment.elements.currentUrlValue.textContent, "https://example.com/current-page");
     assert.match(environment.elements.currentUrlStatus.textContent, /選択してコピー/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("saves the ready current-page QR only as local SVG and high-resolution PNG", async () => {
@@ -381,17 +355,13 @@ test("saves the ready current-page QR only as local SVG and high-resolution PNG"
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "current-url-downloads");
-
-  try {
+  await withPopup(environment, "current-url-downloads", async () => {
     await waitFor(() => environment.elements.currentUrlQr.hidden === false);
     await environment.elements.downloadCurrentUrlSvgButton.trigger("click");
     await environment.elements.downloadCurrentUrlPngButton.trigger("click");
     assert.deepEqual(environment.downloads.map((entry) => entry.filename), ["qr-scan-current-url.svg", "qr-scan-current-url.png"]);
     assert.match(environment.elements.currentUrlStatus.textContent, /高解像度PNG/);
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("loads, applies, and persists the popup theme and language preferences", async () => {
@@ -401,9 +371,7 @@ test("loads, applies, and persists the popup theme and language preferences", as
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "popup-preferences");
-
-  try {
+  await withPopup(environment, "popup-preferences", async () => {
     await waitFor(() => environment.document.documentElement.lang === "en");
     assert.equal(environment.document.documentElement.dataset.theme, "dark");
     assert.equal(environment.elements.themeDark.attributes.get("aria-pressed"), "true");
@@ -413,9 +381,7 @@ test("loads, applies, and persists the popup theme and language preferences", as
     await environment.elements.themeSystem.trigger("click");
     assert.equal(environment.document.documentElement.dataset.theme, "system");
     assert.equal(environment.elements.themeSystem.attributes.get("aria-pressed"), "true");
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("continues with system Japanese preferences when local storage cannot be read", async () => {
@@ -424,15 +390,11 @@ test("continues with system Japanese preferences when local storage cannot be re
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "popup-preferences-storage-error");
-
-  try {
+  await withPopup(environment, "popup-preferences-storage-error", async () => {
     await waitFor(() => environment.elements.currentUrlQr.hidden === false);
     assert.equal(environment.document.documentElement.lang, "ja");
     assert.equal(environment.document.documentElement.dataset.theme, "system");
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
 
 test("uses the supported OS language when no saved language preference exists", async () => {
@@ -442,12 +404,8 @@ test("uses the supported OS language when no saved language preference exists", 
     activeTab: { id: 71, windowId: 17, url: "https://example.com/current-page" },
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
-  const previous = await importPopup(environment, "popup-preferences-system-language");
-
-  try {
+  await withPopup(environment, "popup-preferences-system-language", async () => {
     await waitFor(() => environment.document.documentElement.lang === "en");
     assert.equal(environment.elements.languageEn.attributes.get("aria-pressed"), "true");
-  } finally {
-    restoreEnvironment(previous);
-  }
+  });
 });
