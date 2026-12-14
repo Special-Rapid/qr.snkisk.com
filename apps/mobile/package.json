@@ -51,7 +51,7 @@
     "lint": "expo lint --no-cache",
     "typecheck": "tsc --noEmit && tsc --project tsconfig.test.json && npm run typecheck:eslint-config",
     "typecheck:eslint-config": "tsc --project tsconfig.eslint.json --noEmit",
-    "test": "node --test test/**/*.test.mts",
+    "test": "node --test test/**/*.test.mts src/lib/*.test.ts",
     "check": "npm run lint && npm run typecheck && npm test",
     "doctor": "node ./node_modules/expo-doctor/bin/expo-doctor.js",
     "prepare:assets": "node ../../tooling/prepare-build-assets.mjs --native",

@@ -1,5 +1,8 @@
 {
   "compilerOptions": {
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",

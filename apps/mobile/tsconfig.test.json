@@ -1,5 +1,9 @@
 {
   "compilerOptions": {
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noImplicitOverride": true,
+    "exactOptionalPropertyTypes": true,
     "target": "ES2022",
     "lib": ["ES2022"],
     "module": "NodeNext",
@@ -10,5 +14,5 @@
     "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
-  "include": ["test/**/*.mts", "scripts/patch-dependency-security.mts"]
+  "include": ["test/**/*.mts", "src/lib/*.test.ts", "scripts/patch-dependency-security.mts"]
 }
