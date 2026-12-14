@@ -36,7 +36,11 @@ const targets: AssetTarget[] = [
 ];
 
 function attributes(sourceText: string): Record<string, string | undefined> {
-  return Object.fromEntries([...sourceText.matchAll(/([\w-]+)="([^"]*)"/gu)].map(([, key, value]) => [key, value]));
+  const entries: [string, string][] = [];
+  for (const [, key, value] of sourceText.matchAll(/([\w-]+)="([^"]*)"/gu)) {
+    if (key !== undefined && value !== undefined) entries.push([key, value]);
+  }
+  return Object.fromEntries(entries);
 }
 
 export function parseIcon(svg: string): ParsedIcon {
@@ -44,11 +48,16 @@ export function parseIcon(svg: string): ParsedIcon {
   if (!viewBox || viewBox[1] !== viewBox[2]) throw new Error("Brand SVG must use a square 0 0 viewBox.");
   const layers: ParsedIcon["layers"] = { background: [], foreground: [], cutout: [] };
   for (const match of svg.matchAll(/<rect\s+([^>]+?)\/?>(?:<\/rect>)?/gu)) {
+    if (match[1] === undefined) continue;
     const attribute = attributes(match[1]);
-    if (!((attribute["data-layer"] as string) in layers)) continue;
-    const rectangle = ["x", "y", "width", "height"].map((key) => Number(attribute[key]));
-    if (rectangle.some((value) => !Number.isFinite(value) || value < 0)) throw new Error("Brand SVG contains an invalid rectangle.");
-    layers[attribute["data-layer"] as keyof typeof layers].push({ x: rectangle[0], y: rectangle[1], width: rectangle[2], height: rectangle[3], fill: attribute.fill });
+    const layer = attribute["data-layer"];
+    if (layer !== "background" && layer !== "foreground" && layer !== "cutout") continue;
+    const x = Number(attribute["x"]);
+    const y = Number(attribute["y"]);
+    const width = Number(attribute["width"]);
+    const height = Number(attribute["height"]);
+    if ([x, y, width, height].some((value) => !Number.isFinite(value) || value < 0)) throw new Error("Brand SVG contains an invalid rectangle.");
+    layers[layer].push({ x, y, width, height, fill: attribute["fill"] });
   }
   if (layers.background.length !== 1 || layers.foreground.length === 0) throw new Error("Brand SVG must have one background and foreground rectangles.");
   return { size: Number(viewBox[1]), layers };
@@ -56,8 +65,10 @@ export function parseIcon(svg: string): ParsedIcon {
 
 function color(fill: string | undefined): [number, number, number] {
   const parsed = /^#([\da-f]{6})$/iu.exec(fill ?? "");
-  if (!parsed) throw new Error(`Unsupported brand color: ${fill}`);
-  return [0, 2, 4].map((offset) => Number.parseInt(parsed[1].slice(offset, offset + 2), 16)) as [number, number, number];
+  const hex = parsed?.[1];
+  if (!hex) throw new Error(`Unsupported brand color: ${fill}`);
+  const channel = (offset: number) => Number.parseInt(hex.slice(offset, offset + 2), 16);
+  return [channel(0), channel(2), channel(4)];
 }
 
 function paint(png: PngImage, rectangle: IconRectangle, scale: number, rgba: [number, number, number, number]) {

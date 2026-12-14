@@ -83,7 +83,7 @@ async function download(asset, fetchImpl) {
     const response = await fetchImpl(asset.url, { redirect: "error", credentials: "omit", signal: AbortSignal.timeout(30_000) });
     if (!response.ok)
         throw new Error(`Native asset HTTP ${response.status}: ${asset.sha256}`);
-    if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== asset.mime)
+    if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== asset.mime)
         throw new Error(`Native asset response MIME mismatch: ${asset.sha256}`);
     const length = response.headers.get("content-length");
     if (length !== null && (!response.headers.get("content-encoding") || response.headers.get("content-encoding").toLowerCase() === "identity") && Number(length) !== asset.bytes)
@@ -101,7 +101,7 @@ async function download(asset, fetchImpl) {
     }
     return verify(Buffer.concat(chunks), asset);
 }
-export async function prepareNativeAssets({ root = repositoryRoot, lock, cacheDir = process.env.QR_ASSET_CACHE_DIR || path.join(os.homedir(), ".cache", "qr-scan", "sha256"), offline = process.env.QR_ASSETS_OFFLINE === "1", fetchImpl = fetch } = {}) {
+export async function prepareNativeAssets({ root = repositoryRoot, lock, cacheDir = process.env["QR_ASSET_CACHE_DIR"] || path.join(os.homedir(), ".cache", "qr-scan", "sha256"), offline = process.env["QR_ASSETS_OFFLINE"] === "1", fetchImpl = fetch } = {}) {
     const assets = validateLock(lock ?? JSON.parse(await readFile(path.join(root, "tooling/native-assets.lock.json"), "utf8")));
     root = await realpath(root);
     cacheDir = await canonicalPath(cacheDir);
