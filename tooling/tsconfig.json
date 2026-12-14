@@ -20,6 +20,9 @@
       "../node_modules/@types"
     ],
     "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
     "noEmitOnError": true,
     "declaration": true,
     "sourceMap": false,
