@@ -5,6 +5,9 @@
     "noFallthroughCasesInSwitch": true,
     "noImplicitOverride": true,
     "strict": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
     "paths": {
       "@/*": [
         "./src/*"
