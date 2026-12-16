@@ -70,7 +70,7 @@ const $ = <S extends string>(selector: S) => document.querySelector(selector)! a
 const interpolate = (value: string, fields: Fields = {}) => value.replace(/{{(\w+)}}/g, (_, field) => String(fields[field] ?? ""));
 const t = (name: string, fields?: Fields) => interpolate(messages[state.preferences.locale][name as keyof typeof messages.ja] ?? name, fields);
 
-document.querySelectorAll<HTMLElement>(".nav-item").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
+document.querySelectorAll<HTMLElement>(".nav-item").forEach((button) => button.addEventListener("click", () => showView(button.dataset['view'])));
 $("#start-pairing").addEventListener("click", startPairing);
 $("#restart-pairing").addEventListener("click", startPairing);
 $("#confirm-web").addEventListener("click", () => confirmPair("web"));
@@ -79,8 +79,14 @@ $("#settings-notification-button").addEventListener("click", requestNotification
 $("#disconnect-web").addEventListener("click", revokePair);
 $("#connect-extension").addEventListener("click", connectExtension);
 $("#disconnect-extension").addEventListener("click", disconnectExtension);
-document.querySelectorAll<HTMLElement>("[data-theme-choice]").forEach((button) => button.addEventListener("click", () => updatePreferences({ theme: button.dataset.themeChoice as Theme })));
-document.querySelectorAll<HTMLElement>("[data-locale-choice]").forEach((button) => button.addEventListener("click", () => updatePreferences({ locale: button.dataset.localeChoice as Locale })));
+document.querySelectorAll<HTMLElement>("[data-theme-choice]").forEach((button) => button.addEventListener("click", () => {
+  const theme = button.dataset['themeChoice'];
+  if (theme === "system" || theme === "light" || theme === "dark") updatePreferences({ theme });
+}));
+document.querySelectorAll<HTMLElement>("[data-locale-choice]").forEach((button) => button.addEventListener("click", () => {
+  const locale = button.dataset['localeChoice'];
+  if (locale === "ja" || locale === "en") updatePreferences({ locale });
+}));
 window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (state.preferences.theme === "system") applyPreferences(); });
 window.addEventListener("message", receiveExtensionBridge);
 window.postMessage({ source: "qr-scan-web", type: "page-ready" }, location.origin);
@@ -92,7 +98,7 @@ function showView(name: unknown) {
   state.activeView = name;
   document.querySelectorAll<HTMLElement>(".view").forEach((view) => { view.hidden = view.id !== `${name}-view`; });
   document.querySelectorAll<HTMLElement>(".nav-item").forEach((button) => {
-    const active = button.dataset.view === name;
+    const active = button.dataset['view'] === name;
     button.classList.toggle("active", active);
     button.setAttribute("aria-current", active ? "page" : "false");
   });
@@ -101,18 +107,18 @@ function showView(name: unknown) {
 function applyPreferences() {
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
   const theme = state.preferences.theme === "system" ? (systemDark ? "dark" : "light") : state.preferences.theme;
-  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset['theme'] = theme;
   document.documentElement.lang = state.preferences.locale;
   document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')!.content = theme;
-  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((element) => { element.textContent = t(element.dataset.i18n!); });
-  document.querySelectorAll<HTMLElement>("[data-i18n-aria]").forEach((element) => { element.setAttribute("aria-label", t(element.dataset.i18nAria!)); });
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((element) => { element.textContent = t(element.dataset['i18n'] ?? ""); });
+  document.querySelectorAll<HTMLElement>("[data-i18n-aria]").forEach((element) => { element.setAttribute("aria-label", t(element.dataset['i18nAria'] ?? "")); });
   document.querySelectorAll<HTMLElement>("[data-theme-choice]").forEach((button) => {
-    const selected = button.dataset.themeChoice === state.preferences.theme;
+    const selected = button.dataset['themeChoice'] === state.preferences.theme;
     button.classList.toggle("is-selected", selected);
     button.setAttribute("aria-pressed", String(selected));
   });
   document.querySelectorAll<HTMLElement>("[data-locale-choice]").forEach((button) => {
-    const selected = button.dataset.localeChoice === state.preferences.locale;
+    const selected = button.dataset['localeChoice'] === state.preferences.locale;
     button.classList.toggle("is-selected", selected);
     button.setAttribute("aria-pressed", String(selected));
   });
@@ -133,7 +139,7 @@ function updatePreferences(next: Partial<Preferences>) {
 }
 
 function renderPairingPending() {
-  for (const [selector, label] of [["#start-pairing", "setupStart"], ["#restart-pairing", "pairRestart"]]) {
+  for (const [selector, label] of [["#start-pairing", "setupStart"], ["#restart-pairing", "pairRestart"]] as const) {
     const button = document.querySelector<HTMLButtonElement>(selector)!;
     button.disabled = state.pairing;
     button.setAttribute("aria-busy", String(state.pairing));
@@ -212,7 +218,7 @@ function verifyPairingInBrowser(siteKey: string): Promise<string> {
       if (finished) return;
       const id = widget.render(container, {
         sitekey: siteKey, action: "qr_pairing", language: state.preferences.locale, size: "compact",
-        theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
+        theme: document.documentElement.dataset['theme'] === "dark" ? "dark" : "light",
         callback: token => settle(token),
         "error-callback": () => settle(), "expired-callback": () => settle(), "timeout-callback": () => settle(),
       });
@@ -266,7 +272,7 @@ async function startPairing() {
   renderPairingPending();
   try {
     const pair = await requestPairingCode();
-    if (!isCanonicalPairCode(pair.code) || typeof pair.receiverId !== "string") throw new Error(t("unauthorized"));
+    if (!isCanonicalPairCode(pair['code']) || typeof pair['receiverId'] !== "string") throw new Error(t("unauthorized"));
     const credential: CredentialFields = { ...pair, role: "web" };
     try { sessionStorage.setItem(key, JSON.stringify(credential)); }
     catch { throw new Error(t("pairSaveFailed")); }
@@ -303,20 +309,20 @@ async function refreshPairing() {
   try {
     const detail = await api(pairPath(pending.code, "status"), { headers: pairingHeaders(pending.receiverId) }) as Fields;
     if (state.credential !== pending || state.pairing) return;
-    if (detail.code !== pending.code || (detail.attemptId ?? detail.receiverId) !== pending.receiverId) {
+    if (detail['code'] !== pending.code || (detail['attemptId'] ?? detail['receiverId']) !== pending.receiverId) {
       if (pending.status !== "paired") return renderUnpaired(t("pairExpired"), true, true);
       return setPairStatus(t("unauthorized"), true);
     }
-    if (detail.status === "revoked") {
+    if (detail['status'] === "revoked") {
       observeRevocation(t("pairRevoked"), pending.status !== "paired");
       return;
     }
     const credential = {
-      ...pending, status: detail.status, phrase: detail.phrase, expiresAt: detail.expiresAt,
-      peerLabel: detail.peerLabel, selfConfirmed: detail.selfConfirmed,
+      ...pending, status: detail['status'], phrase: detail['phrase'], expiresAt: detail['expiresAt'],
+      peerLabel: detail['peerLabel'], selfConfirmed: detail['selfConfirmed'],
     };
     state.credential = credential;
-    if (detail.status === "paired") {
+    if (detail['status'] === "paired") {
       localStorage.setItem(key, JSON.stringify(state.credential));
       sessionStorage.removeItem(key);
       renderInbox();
@@ -324,7 +330,7 @@ async function refreshPairing() {
       if (state.credential === credential && !state.pairing) openSocket();
       return;
     }
-    if (detail.status === "expired") return renderUnpaired(t("pairExpired"), true, pending.status !== "paired");
+    if (detail['status'] === "expired") return renderUnpaired(t("pairExpired"), true, pending.status !== "paired");
     renderPairing();
     schedulePairRefresh();
   } catch (error) { handlePairAttemptError(pending, error); }
@@ -561,11 +567,11 @@ function renderConnector() {
 }
 
 function addEvent(event: EventFields) {
-  if (state.events.has(event.id)) return false;
+  if (typeof event.id !== "string" || state.events.has(event.id)) return false;
   state.events.set(event.id, event);
   const fragment = $("#event-template").content.cloneNode(true) as DocumentFragment;
   const item = fragment.querySelector<HTMLElement>(".event")!;
-  item.dataset.eventId = event.id as string;
+  item.dataset['eventId'] = event.id;
   fragment.querySelector<HTMLElement>(".event-host")!.textContent = (event.host ?? t("eventText")) as string;
   fragment.querySelector<HTMLElement>(".event-value")!.textContent = event.data as string;
   fragment.querySelector<HTMLElement>(".event-time")!.textContent = new Intl.DateTimeFormat(state.preferences.locale === "ja" ? "ja-JP" : "en-US", { dateStyle: "medium", timeStyle: "short" }).format(new Date(event.createdAt as string | number));
@@ -617,7 +623,7 @@ function scheduleAckRetry(pair: PairIdentity, eventId: string, expiresAt: unknow
   const expiresAtMs = typeof expiresAt === "number" && expiresAt > Date.now() ? expiresAt : Date.now() + 10 * 60 * 1000;
   const retry = () => {
     const pending = state.pendingAcks.get(eventId); if (!pending || !isActivePair(pair)) return;
-    if (Date.now() >= pending.expiresAt) return state.pendingAcks.delete(eventId);
+    if (Date.now() >= pending.expiresAt) { state.pendingAcks.delete(eventId); return; }
     pending.attempt += 1; void acknowledgeEvent(pair, eventId, pending.expiresAt);
     if (state.pendingAcks.has(eventId)) pending.timer = window.setTimeout(retry, Math.min(30_000, 1_000 * 2 ** pending.attempt));
   };
@@ -847,7 +853,12 @@ function formatPairCode(code: unknown) { return typeof code === "string" && code
 function remainingTime(expiresAt: unknown) { const seconds = Math.max(0, Math.ceil((new Date(expiresAt as string | number).getTime() - Date.now()) / 1000)); return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
 function base64UrlToUint8Array(value: unknown) { const padded = (value as string) + "=".repeat((4 - (value as { length: number }).length % 4) % 4); const binary = atob(padded.replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from(binary, (character) => character.charCodeAt(0)); }
 async function api(path: string, options: ApiOptions = {}): Promise<unknown> {
-  const response = await fetch(receiverApiPath(path), { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined });
+  const { body, ...request } = options;
+  const response = await fetch(receiverApiPath(path), {
+    ...request,
+    headers: { "content-type": "application/json", ...request.headers },
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
   const data: unknown = await response.json().catch(() => ({}));
   if (!response.ok) {
     const failure = data as { error?: unknown; siteKey?: unknown } | null;

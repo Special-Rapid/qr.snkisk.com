@@ -50,15 +50,15 @@ self.addEventListener("push", (event) => {
       const payload: unknown = event.data?.json();
       if (isRecord(payload)) data = payload;
     } catch { /* Malformed push data uses the existing generic notification. */ }
-    const eventId = typeof data?.eventId === "string" && data.eventId ? data.eventId : crypto.randomUUID();
-    const code = typeof data?.code === "string" ? data.code : "";
+    const eventId = typeof data?.['eventId'] === "string" && data['eventId'] ? data['eventId'] : crypto.randomUUID();
+    const code = typeof data?.['code'] === "string" ? data['code'] : "";
     await self.registration.showNotification("QR Scan に届きました", {
       body: "新しい読み取り結果があります。",
       tag: `qr-scan-handoff:${eventId}`,
       renotify: false,
       data: { inbox: "/", code, eventId }
     });
-    if (code && eventId) await queueAckWork(() => queueAndDrainAck(code, eventId, data?.expiresAt));
+    if (code && eventId) await queueAckWork(() => queueAndDrainAck(code, eventId, data?.['expiresAt']));
   })());
 });
 
@@ -73,7 +73,7 @@ self.addEventListener("sync", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (isRecord(event.data) && event.data.type === "retry-handoff-acks") {
+  if (isRecord(event.data) && event.data['type'] === "retry-handoff-acks") {
     event.waitUntil(queueAckWork(async () => drainAcks(await caches.open(ACK_CACHE))));
   }
 });
@@ -168,18 +168,18 @@ async function readAck(cache: Cache, key: Request, now: number): Promise<AckReco
   catch { return null; }
   if (!isRecord(saved)) return null;
   const fields = saved;
-  if (typeof fields.code !== "string" || !fields.code || typeof fields.eventId !== "string" || !fields.eventId) return null;
-  if (typeof fields.expiresAt === "number" && Number.isFinite(fields.expiresAt) &&
-      typeof fields.attempts === "number" && Number.isInteger(fields.attempts) && fields.attempts >= 0 &&
-      typeof fields.nextAttemptAt === "number" && Number.isFinite(fields.nextAttemptAt)) {
-    return { code: fields.code, eventId: fields.eventId, expiresAt: fields.expiresAt,
-      attempts: fields.attempts, nextAttemptAt: fields.nextAttemptAt };
+  if (typeof fields['code'] !== "string" || !fields['code'] || typeof fields['eventId'] !== "string" || !fields['eventId']) return null;
+  if (typeof fields['expiresAt'] === "number" && Number.isFinite(fields['expiresAt']) &&
+      typeof fields['attempts'] === "number" && Number.isInteger(fields['attempts']) && fields['attempts'] >= 0 &&
+      typeof fields['nextAttemptAt'] === "number" && Number.isFinite(fields['nextAttemptAt'])) {
+    return { code: fields['code'], eventId: fields['eventId'], expiresAt: fields['expiresAt'],
+      attempts: fields['attempts'], nextAttemptAt: fields['nextAttemptAt'] };
   }
 
   if ("expiresAt" in fields || "attempts" in fields || "nextAttemptAt" in fields) return null;
 
   // Existing records contain only IDs. Preserve one attempt with a bounded queue lifetime.
-  const legacy = { code: fields.code, eventId: fields.eventId, expiresAt: now + LEGACY_ACK_MAX_AGE_MS,
+  const legacy = { code: fields['code'], eventId: fields['eventId'], expiresAt: now + LEGACY_ACK_MAX_AGE_MS,
     attempts: ACK_MAX_ATTEMPTS - 1, nextAttemptAt: now };
   await saveAck(cache, key, legacy);
   return legacy;
