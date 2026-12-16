@@ -333,7 +333,12 @@ function mutatePendingAcks(mutation: AckMutation, reschedule = false) {
 }
 async function state() { const connector = await withStorage(() => getConnector()); return { connector: connector ? { id: connector.id, code: connector.code } : null }; }
 async function api(path: string, options: ApiOptions = {}): Promise<unknown> {
-  const response = await fetch(`${API_ORIGIN}${path}`, { ...options, headers: { "content-type": "application/json", ...(options.headers ?? {}) }, body: options.body ? JSON.stringify(options.body) : undefined });
+  const { body, ...request } = options;
+  const response = await fetch(`${API_ORIGIN}${path}`, {
+    ...request,
+    headers: { "content-type": "application/json", ...request.headers },
+    ...(body ? { body: JSON.stringify(body) } : {})
+  });
   const data: unknown = await response.json().catch(() => ({}));
   if (!response.ok) throw new ConnectionResponseError(response.status, (data as ResponseProjection).error);
   return data;

@@ -37,7 +37,7 @@ export function createPeer() {
       steps.push("expired");
       return fail(410, "expired");
     }
-    if (post && path === base + "/claim" && typeof body.label === "string") {
+    if (post && path === base + "/claim" && typeof body['label'] === "string") {
       if (state !== "idle" && state !== "revoked") return fail(409, "already_claimed");
       state = "requested";
       receipt = "none";
@@ -53,7 +53,7 @@ export function createPeer() {
       }
       return Response.json(status());
     }
-    if (post && body.role === "mobile" && body.token === token && body.attemptId === attemptId) {
+    if (post && body['role'] === "mobile" && body['token'] === token && body['attemptId'] === attemptId) {
       if (path === base + "/confirm" && state === "requested") {
         state = "confirming";
         steps.push("confirmed");
@@ -74,22 +74,22 @@ export function createPeer() {
       return Response.json({ devices, deviceCount: devices.length });
     }
     if (state !== "paired") return fail(409, "not_paired");
-    if (post && path === "/api/v1/handoffs" && body.data === value && receipt === "none") {
+    if (post && path === "/api/v1/handoffs" && body['data'] === value && receipt === "none") {
       receipt = "pending";
       steps.push("sent");
       return Response.json(report());
     }
     if (post && path === "/api/v1/handoffs/status" && receipt !== "none") {
-      const targets: unknown = body.handoffs;
+      const targets: unknown = body['handoffs'];
       if (!Array.isArray(targets) || targets.length !== 1) return fail(400, "invalid");
       const item: unknown = targets[0];
-      if (!isRecord(item) || item.code !== code || item.eventId !== eventId) return fail(400, "invalid");
+      if (!isRecord(item) || item['code'] !== code || item['eventId'] !== eventId) return fail(400, "invalid");
       const reply = report();
       if (receipt === "pending" && !busy) {
         busy = true;
         steps.push("pending");
         try {
-          if (await deliverToDesktop() === item.eventId) {
+          if (await deliverToDesktop() === item['eventId']) {
             receipt = "acknowledged";
             steps.push("desktop-ack");
           }

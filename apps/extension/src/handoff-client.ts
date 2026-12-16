@@ -15,7 +15,7 @@ export async function handoffApi(path: string, { method = "GET", body, headers =
       method,
       credentials: "omit",
       headers: { accept: "application/json", "content-type": "application/json", ...headers },
-      body: body ? JSON.stringify(body) : undefined
+      ...(body ? { body: JSON.stringify(body) } : {})
     });
   } catch {
     throw handoffError("network");
