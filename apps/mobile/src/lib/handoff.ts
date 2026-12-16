@@ -7,13 +7,13 @@ const HANDOFF_ORIGIN = process.env.EXPO_PUBLIC_HANDOFF_ORIGIN ?? 'https://qr.snk
 
 export type PairCredential = {
   code: string;
-  attemptId?: string;
+  attemptId?: string | undefined;
   receiverId: string;
   token: string;
   role: 'mobile';
   phrase: string;
   expiresAt: number;
-  status?: 'pending' | 'paired' | 'expired' | 'revoked';
+  status?: 'pending' | 'paired' | 'expired' | 'revoked' | undefined;
 };
 
 export type MobileIdentity = {
@@ -38,7 +38,7 @@ export type HandoffReceipt = {
   handoffs: (HandoffTarget & { status?: 'pending' | 'acknowledged' | 'expired' })[];
 };
 
-type ApiError = Error & { code?: string; status?: number };
+type ApiError = Error & { code?: string; status?: number | undefined };
 
 export async function claimPair(code: string, label: string, identity?: MobileIdentity | null): Promise<PairCredential> {
   return request(`/api/v1/pairs/${encodeURIComponent(code)}/claim`, {
@@ -177,7 +177,7 @@ async function request(path: string, options: { method?: string; headers?: Recor
     response = await fetch(`${HANDOFF_ORIGIN}${path}`, {
       method: options.method ?? 'GET',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...options.headers },
-      body: options.body ? JSON.stringify(options.body) : undefined,
+      ...(options.body ? { body: JSON.stringify(options.body) } : {}),
     });
   } catch {
     throw apiError('network');

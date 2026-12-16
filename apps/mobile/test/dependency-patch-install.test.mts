@@ -55,11 +55,14 @@ test('patch適用: 再実行を許可し未知sourceでは全対象を変更し�
     for (const [path, source] of previousSources) writeFileSync(path, source);
     assert.equal(run().status, 0);
     assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), patched);
-    writeFileSync(files[files.length - 1], 'unknown upstream source');
+    const lastFile = files.at(-1);
+    const lastPatch = patched.at(-1);
+    assert.ok(lastFile && lastPatch);
+    writeFileSync(lastFile, 'unknown upstream source');
     const before = files.map(file => readFileSync(file, 'utf8'));
     assert.notEqual(run().status, 0);
     assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), before);
-    writeFileSync(files[files.length - 1], patched[patched.length - 1]);
+    writeFileSync(lastFile, lastPatch);
     writeFileSync(join(decoder, 'package.json'), JSON.stringify({ version: '0.4.2', main: 'index.js' }));
     const wrongVersion = run();
     assert.notEqual(wrongVersion.status, 0);

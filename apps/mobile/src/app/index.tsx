@@ -308,7 +308,8 @@ export default function ScannerScreen() {
     acquisition.current = null;
     scanLocked.current = true;
     const nextCandidates = collectBarcodeCandidates(scans);
-    if (nextCandidates.length === 0) {
+    const candidate = nextCandidates[0];
+    if (!candidate) {
       scanLocked.current = false;
       setPhase('ready');
       return;
@@ -319,7 +320,6 @@ export default function ScannerScreen() {
     }
     await freezePreview();
     if (generation !== scanGeneration.current) return;
-    const candidate = nextCandidates[0];
     setResult(candidate);
     setPhase('result');
     setActionNotice(t.deliveryPrompt);

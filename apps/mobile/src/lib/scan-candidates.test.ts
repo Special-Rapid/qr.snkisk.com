@@ -15,7 +15,7 @@ test('deduplicates barcode candidates by their normalized handoff payload', () =
     { data: 'plain text', type: 'code128' },
   ]);
   assert.deepEqual(candidates.map((candidate) => candidate.data), ['https://example.com', 'plain text']);
-  assert.equal(candidates[0].id, 'barcode-1');
+  assert.equal(candidates[0]?.id, 'barcode-1');
 });
 
 test('extracts only safe URL text candidates from OCR blocks and retains fixed bounds', () => {
@@ -23,7 +23,7 @@ test('extracts only safe URL text candidates from OCR blocks and retains fixed b
     { text: '案内 example.com/path。 mail hello@example.com ftp://unsafe.example', x: 20, y: 40, width: 200, height: 36 },
   ]);
   assert.deepEqual(candidates.map((candidate) => candidate.data), ['https://example.com/path']);
-  assert.deepEqual(candidates[0].bounds, { x: 20, y: 40, width: 200, height: 36 });
+  assert.deepEqual(candidates[0]?.bounds, { x: 20, y: 40, width: 200, height: 36 });
 });
 
 test('keeps candidates without usable coordinates and accepts zero dimensions', () => {
