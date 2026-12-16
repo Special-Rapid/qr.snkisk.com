@@ -43,7 +43,7 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
   if (bytes.length >= 30 && text(0, 4) === "RIFF" && text(8, 4) === "WEBP") {
     const chunk = text(12, 4);
     if (chunk === "VP8X") {
-      const dimension = (offset: number) => 1 + (bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16);
+      const dimension = (offset: number) => 1 + (data.getUint16(offset, true) | data.getUint8(offset + 2) << 16);
       return { width: dimension(24), height: dimension(27) };
     }
     if (chunk === "VP8 " && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
@@ -59,7 +59,7 @@ export function imageDimensions(bytes: Uint8Array): { width: number; height: num
       if (bytes[offset++] !== 0xff) return null;
       while (offset < bytes.length && bytes[offset] === 0xff) offset++;
       const marker = bytes[offset++];
-      if (marker === 0xda || marker === 0xd9 || offset + 2 > bytes.length) return null;
+      if (marker === undefined || marker === 0xda || marker === 0xd9 || offset + 2 > bytes.length) return null;
       const length = data.getUint16(offset);
       if (length < 2 || offset + length > bytes.length) return null;
       if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {

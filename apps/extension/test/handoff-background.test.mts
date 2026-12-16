@@ -98,7 +98,7 @@ test("claims a one-time website link as a private connector and opens a received
 
     environment.chrome.notifications.onClicked.emit("qr-scan-handoff:event-1");
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.equal(environment.tabs[0].url, "https://example.com/from-phone");
+    assert.equal(environment.tabs[0]?.url, "https://example.com/from-phone");
   });
 });
 
@@ -157,7 +157,7 @@ test("deduplicates a redelivered extension Push by event id", async () => {
     await deliver();
 
     assert.equal(environment.notifications.length, 1);
-    assert.equal(environment.notifications[0].id, "qr-scan-handoff:event-1");
+    assert.equal(environment.notifications[0]?.id, "qr-scan-handoff:event-1");
     assert.equal(requests.filter((url) => url.includes("/ack?connector=connector-1")).length, 2);
   }, workerScope);
 });
@@ -304,6 +304,7 @@ test("resumes the connector after a transient health failure and bounds retries 
       await settle();
       assert.equal(healthRequests, 1);
       assert.equal(sockets.length, 1);
+      assert.ok(sockets[0]);
       sockets[0].dispatchEvent(new Event("open"));
       sockets[0].close();
 
@@ -317,6 +318,7 @@ test("resumes the connector after a transient health failure and bounds retries 
       await settle();
       assert.equal(healthRequests, 3);
       assert.equal(sockets.length, 2);
+      assert.ok(sockets[1]);
       sockets[1].dispatchEvent(new Event("open"));
       sockets[1].close();
       for (const delay of [5000, 10000, 20000]) {
@@ -500,6 +502,7 @@ test("preserves the active socket after a failed write and fences delayed notifi
       assert.ok(sockets[0]);
       assert.match(sockets[0].url, /connector=old$/);
 
+      assert.ok(sockets[0]);
       sockets[0].dispatchEvent(new MessageEvent("message", { data: JSON.stringify({ type: "handoff", eventId: "old-event" }) }));
       rejectReplacement = false;
       assert.equal((await claim()).ok, true);

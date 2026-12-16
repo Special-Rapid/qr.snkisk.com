@@ -9,8 +9,10 @@ const host = "127.0.0.1";
 const port = 34971;
 const endpoint = host + ":" + port;
 const png = await QRCode.toDataURL(value, { errorCorrectionLevel: "H", margin: 5, width: 900 });
+const encoded = png.split(",")[1];
+if (!encoded) throw new Error("Missing QR fixture data");
 await mkdir("output", { recursive: true });
-await writeFile("output/synthetic.png", Buffer.from(png.split(",")[1], "base64"));
+await writeFile("output/synthetic.png", Buffer.from(encoded, "base64"));
 
 const server = createServer(async (request, response) => {
   response.setHeader("Content-Type", "application/json");

@@ -66,7 +66,11 @@ fileInput.addEventListener("change", scanSelectedImage);
 copyCurrentUrlButton.addEventListener("click", copyCurrentUrl);
 downloadCurrentUrlSvgButton.addEventListener("click", () => downloadCurrentUrlQr("svg"));
 downloadCurrentUrlPngButton.addEventListener("click", () => downloadCurrentUrlQr("png"));
-preferenceButtons.forEach((button) => button.addEventListener("click", () => updatePreference(button.dataset.preference!, button.dataset.value)));
+preferenceButtons.forEach((button) => button.addEventListener("click", () => {
+  const key = button.dataset["preference"];
+  if (key === "theme" || key === "language") return updatePreference(key, button.dataset["value"]);
+  return undefined;
+}));
 systemTheme?.addEventListener?.("change", () => {
   if (preferences.theme === "system") applyPreferences();
 });
@@ -115,15 +119,29 @@ async function updatePreference(key: string, value: unknown) {
   }
 }
 
+function isCopyKey(key: string | undefined): key is CopyKey {
+  return key !== undefined && Object.hasOwn(COPY.ja, key);
+}
+
 function applyPreferences() {
   const root = document.documentElement;
   root.lang = preferences.language;
-  root.dataset.theme = preferences.theme;
+  root.dataset['theme'] = preferences.theme;
   root.style.colorScheme = preferences.theme === "system" ? "light dark" : preferences.theme;
   themeColorMeta?.setAttribute("content", resolvedTheme() === "dark" ? "#0d1628" : "#f7faff");
-  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((element) => { element.textContent = t(element.dataset.i18n as CopyKey); });
-  document.querySelectorAll<HTMLElement>("[data-i18n-aria-label]").forEach((element) => { element.setAttribute("aria-label", t(element.dataset.i18nAriaLabel as CopyKey)); });
-  preferenceButtons.forEach((button) => button.setAttribute("aria-pressed", String(preferences[button.dataset.preference as keyof Preferences] === button.dataset.value)));
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((element) => {
+    const key = element.dataset["i18n"];
+    if (isCopyKey(key)) element.textContent = t(key);
+  });
+  document.querySelectorAll<HTMLElement>("[data-i18n-aria-label]").forEach((element) => {
+    const key = element.dataset["i18nAriaLabel"];
+    if (isCopyKey(key)) element.setAttribute("aria-label", t(key));
+  });
+  preferenceButtons.forEach((button) => {
+    const key = button.dataset["preference"];
+    const selected = (key === "theme" || key === "language") && preferences[key] === button.dataset["value"];
+    button.setAttribute("aria-pressed", String(selected));
+  });
   renderCurrentUrlStatus();
   renderCurrentUrlUnavailable();
   renderScanStatus();
@@ -154,7 +172,7 @@ async function initializeCurrentUrlQr() {
     currentUrlValue.hidden = false;
     currentUrlQr.hidden = false;
     currentUrlLoading.hidden = true;
-    currentUrlQrFrame.dataset.state = "ready";
+    currentUrlQrFrame.dataset['state'] = "ready";
     setCurrentUrlStatus("currentUrlReady", "success");
     copyCurrentUrlButton.disabled = false;
     setCurrentUrlExportEnabled(true);
@@ -164,7 +182,7 @@ async function initializeCurrentUrlQr() {
 }
 
 function showCurrentUrlQrUnavailable(currentUrl: string, error: unknown) {
-  currentUrlQrFrame.dataset.state = "too-large";
+  currentUrlQrFrame.dataset['state'] = "too-large";
   currentUrlQr.hidden = true;
   currentUrlLoading.hidden = true;
   currentUrlUnavailable.hidden = false;
@@ -211,7 +229,7 @@ async function downloadCurrentUrlQr(format: "svg" | "png") {
   } catch {
     setCurrentUrlStatus("currentUrlDownloadError", "error");
   } finally {
-    if (currentUrlQrFrame.dataset.state === "ready") button.disabled = false;
+    if (currentUrlQrFrame.dataset['state'] === "ready") button.disabled = false;
   }
 }
 
@@ -238,7 +256,7 @@ function downloadBlob(blob: Blob, filename: string) {
 
 function setCurrentUrlState(state: "loading" | "unsupported" | "error") {
   currentUrl = null;
-  currentUrlQrFrame.dataset.state = state;
+  currentUrlQrFrame.dataset['state'] = state;
   currentUrlQr.hidden = true;
   currentUrlLoading.hidden = state !== "loading";
   currentUrlUnavailable.hidden = true;
@@ -257,7 +275,7 @@ function setCurrentUrlStatus(key: CopyKey, tone: StatusTone = "") {
 
 function renderCurrentUrlStatus() {
   currentUrlStatus.textContent = t(currentUrlStatusKey);
-  currentUrlStatus.dataset.tone = currentUrlStatusTone;
+  currentUrlStatus.dataset['tone'] = currentUrlStatusTone;
 }
 
 function renderCurrentUrlUnavailable() {
@@ -359,7 +377,7 @@ function setStatus(key: CopyKey, tone: StatusTone = "", values: Substitutions = 
 
 function renderScanStatus() {
   status.textContent = t(scanStatusKey, scanStatusValues);
-  status.dataset.tone = scanStatusTone;
+  status.dataset['tone'] = scanStatusTone;
 }
 
 function showError(key: CopyKey) {

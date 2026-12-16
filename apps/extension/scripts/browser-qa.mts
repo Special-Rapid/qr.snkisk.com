@@ -62,7 +62,9 @@ try {
     await page.goto(new URL("/popup.html", url).href);
     const file = page.locator("#image-file");
     const qr = await QRCode.toDataURL(value, { errorCorrectionLevel: "H", margin: 5, width: 900 });
-    await file.setInputFiles({ name: "synthetic.png", mimeType: "image/png", buffer: Buffer.from(qr.split(",")[1], "base64") });
+    const encoded = qr.split(",")[1];
+    if (!encoded) throw new Error("Missing QR fixture data");
+    await file.setInputFiles({ name: "synthetic.png", mimeType: "image/png", buffer: Buffer.from(encoded, "base64") });
     await page.locator("#result-list").getByText(value, { exact: true }).waitFor();
     assert.equal(await page.locator("#result-list a").count(), 0);
     await page.screenshot({ path: join(output, "decoded.png"), fullPage: true });
@@ -72,7 +74,7 @@ try {
     const message = await page.locator("#status").innerText();
     assert.ok(message);
     await page.screenshot({ path: join(output, "invalid.png"), fullPage: true });
-    await file.setInputFiles({ name: "retry.png", mimeType: "image/png", buffer: Buffer.from(qr.split(",")[1], "base64") });
+    await file.setInputFiles({ name: "retry.png", mimeType: "image/png", buffer: Buffer.from(encoded, "base64") });
     await page.locator("#result-list").getByText(value, { exact: true }).waitFor();
     assert.equal(await page.locator("#result-list li").count(), 1);
     assert.deepEqual(errors, []);

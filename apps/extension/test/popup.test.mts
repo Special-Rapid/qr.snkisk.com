@@ -277,7 +277,7 @@ test("renders the current normal Web URL as a QR code without changing page scan
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, false);
     assert.equal(environment.elements.downloadCurrentUrlSvgButton.disabled, false);
     assert.equal(environment.elements.downloadCurrentUrlPngButton.disabled, false);
-    assert.equal(environment.elements.currentUrlQrFrame.dataset.state, "ready");
+    assert.equal(environment.elements.currentUrlQrFrame.dataset['state'], "ready");
     assert.match(environment.elements.currentUrlStatus.textContent, /別の端末/);
   });
 });
@@ -288,7 +288,7 @@ test("makes browser-internal pages unavailable for current URL QR generation", a
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
   await withPopup(environment, "current-url-unsupported", async () => {
-    await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "unsupported");
+    await waitFor(() => environment.elements.currentUrlQrFrame.dataset['state'] === "unsupported");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, true);
     assert.equal(environment.elements.downloadCurrentUrlSvgButton.disabled, true);
@@ -303,7 +303,7 @@ test("explains how to recover when the current tab cannot be read", async () => 
     queryActiveTab: async () => { throw new Error("tab_query_failed"); }
   });
   await withPopup(environment, "current-url-error", async () => {
-    await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "error");
+    await waitFor(() => environment.elements.currentUrlQrFrame.dataset['state'] === "error");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.copyCurrentUrlButton.disabled, true);
     assert.match(environment.elements.currentUrlStatus.textContent, /もう一度ポップアップを開いて/);
@@ -317,7 +317,7 @@ test("keeps an oversized Web URL available to copy when it cannot fit in a QR co
     captureVisibleTab: async () => "data:image/png;base64,AA=="
   });
   await withPopup(environment, "current-url-too-large", async () => {
-    await waitFor(() => environment.elements.currentUrlQrFrame.dataset.state === "too-large");
+    await waitFor(() => environment.elements.currentUrlQrFrame.dataset['state'] === "too-large");
     assert.equal(environment.elements.currentUrlQr.hidden, true);
     assert.equal(environment.elements.currentUrlUnavailable.hidden, false);
     assert.equal(environment.elements.currentUrlValue.textContent, oversizedUrl);
@@ -373,13 +373,13 @@ test("loads, applies, and persists the popup theme and language preferences", as
   });
   await withPopup(environment, "popup-preferences", async () => {
     await waitFor(() => environment.document.documentElement.lang === "en");
-    assert.equal(environment.document.documentElement.dataset.theme, "dark");
+    assert.equal(environment.document.documentElement.dataset['theme'], "dark");
     assert.equal(environment.elements.themeDark.attributes.get("aria-pressed"), "true");
     await environment.elements.languageJa.trigger("click");
     assert.equal(environment.document.documentElement.lang, "ja");
     assert.deepEqual(preferences, { theme: "dark", language: "ja" });
     await environment.elements.themeSystem.trigger("click");
-    assert.equal(environment.document.documentElement.dataset.theme, "system");
+    assert.equal(environment.document.documentElement.dataset['theme'], "system");
     assert.equal(environment.elements.themeSystem.attributes.get("aria-pressed"), "true");
   });
 });
@@ -393,7 +393,7 @@ test("continues with system Japanese preferences when local storage cannot be re
   await withPopup(environment, "popup-preferences-storage-error", async () => {
     await waitFor(() => environment.elements.currentUrlQr.hidden === false);
     assert.equal(environment.document.documentElement.lang, "ja");
-    assert.equal(environment.document.documentElement.dataset.theme, "system");
+    assert.equal(environment.document.documentElement.dataset['theme'], "system");
   });
 });
 
