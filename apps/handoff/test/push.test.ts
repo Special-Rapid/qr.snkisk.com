@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { describe, expect, it } from "vitest";
 import * as webpush from "web-push";
 import { createHandoffPushSender, deliverHandoffPush, type DeliveryChannel } from "../src/push";
@@ -20,8 +21,8 @@ describe("handoff delivery", () => {
     });
     await expect(send(extension, config, "event-1", "AB2CDE3F", 60_000)).resolves.toEqual({ sent: true });
     expect(calls).toHaveLength(1);
-    expect(calls[0][1]).toBe(JSON.stringify({ type: "handoff", eventId: "event-1", code: "AB2CDE3F", expiresAt: 60_000 }));
-    expect(calls[0][2]).toMatchObject({ TTL: 60, urgency: "high", vapidDetails: config });
+    expect(requiredValue(calls[0])[1]).toBe(JSON.stringify({ type: "handoff", eventId: "event-1", code: "AB2CDE3F", expiresAt: 60_000 }));
+    expect(requiredValue(calls[0])[2]).toMatchObject({ TTL: 60, urgency: "high", vapidDetails: config });
   });
 
   it("sends the library's encrypted request without following redirects", async () => {

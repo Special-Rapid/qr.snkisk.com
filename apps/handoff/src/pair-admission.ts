@@ -85,7 +85,7 @@ export async function reservePendingWebPair(
   `).bind(pair.code, pair.receiverId, pair.tokenHash, pair.phrase, pair.label, pair.expiresAt, epoch, now,
     proof.expiresAt, proof.digest);
   const [reserved, consumed] = await db.batch<{ id: number }>([reservation, consumeProof]);
-  return reserved.results.length === 1 && consumed.results.length === 1;
+  return reserved?.results.length === 1 && consumed?.results.length === 1;
 }
 
 export type AdmissionSlot = PendingWebPair & {
@@ -205,7 +205,7 @@ export async function confirmAdmissionSlot(
         AND i.mobile_id = s.mobile_id
     ) AS prepared FROM pair_admission_slots s WHERE ${exactSlot}`).bind(...identity),
   ]);
-  const state = results[results.length - 1].results[0];
+  const state = results[results.length - 1]?.results[0];
   if (state?.prepared === 1) return "prepared";
   if (state && state[flag] === 1 && Number(state.expires_at) > now && state[peerFlag] === 0) return "pending";
   return "unavailable";
@@ -288,7 +288,7 @@ export async function settleRoomInitialization(
       AND EXISTS (SELECT 1 FROM pair_admission_slots s WHERE s.id = ?2 AND s.generation = ?3 AND s.code IS NULL)
       AND EXISTS (${exactPair})`).bind(...args),
   ]);
-  return result[1].meta.changes === 1;
+  return result[1]?.meta.changes === 1;
 }
 
 export async function persistReservedRevocation(db: D1Database, identity: RoomInitialization): Promise<boolean> {
@@ -307,5 +307,5 @@ export async function persistReservedRevocation(db: D1Database, identity: RoomIn
       WHERE id = ?2 AND revoked_at IS NULL AND EXISTS (${revokedPair})`).bind(...args),
     db.prepare(revokedPair).bind(...args.slice(0, 3)),
   ]);
-  return results[results.length - 1].results.length === 1;
+  return results[results.length - 1]?.results.length === 1;
 }

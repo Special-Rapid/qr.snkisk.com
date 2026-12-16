@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import receiversMigration from '../migrations/0001_receivers_and_pairs.sql?raw';
@@ -61,9 +62,10 @@ it('only checks WebSocket retirements on a scheduled tick while admission is off
     expect(sql).toMatch(/^UPDATE web_socket_leases SET retire_at/);
     return { bind: () => ({ all: async () => ({ results: [] }) }) };
   });
+  const withoutPrototype = { ...env };
+  delete withoutPrototype.PAIR_ADMISSION_PROTOTYPE;
   await expect(worker.scheduled(createScheduledController({ cron: reconciliationCron }), {
-    ...env,
-    PAIR_ADMISSION_PROTOTYPE: undefined,
+    ...withoutPrototype,
     DB: { prepare } as unknown as D1Database,
   })).resolves.toBeUndefined();
   expect(prepare).toHaveBeenCalledOnce();
@@ -264,8 +266,8 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       expect(await ctx.storage.getAlarm()).toBeNull();
       const sockets = ctx.getWebSockets('web');
       expect(sockets).toHaveLength(1);
-      expect(sockets[0].readyState).toBe(WebSocket.OPEN);
-      sockets[0].close();
+      expect(requiredValue(sockets[0]).readyState).toBe(WebSocket.OPEN);
+      requiredValue(sockets[0]).close();
     });
   });
 

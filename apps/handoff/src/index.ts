@@ -187,7 +187,7 @@ export class PairingRoom extends DurableObject<Env> {
   private readonly pendingWebSockets = new Set<string>();
   private checkedLegacyWebSockets = false;
 
-  async fetch(request: Request) {
+  override async fetch(request: Request) {
     this.closeLegacyWebSockets();
     const url = new URL(request.url);
     if (request.method === "POST" && url.pathname === "/retire-web-socket") {
@@ -237,7 +237,7 @@ export class PairingRoom extends DurableObject<Env> {
     return json({ error: "not_found" }, 404);
   }
 
-  async alarm() {
+  override async alarm() {
     this.closeLegacyWebSockets();
     this.activeAlarms += 1;
     try {
@@ -504,7 +504,7 @@ export class PairingRoom extends DurableObject<Env> {
         LIMIT ?1
       `).bind(maxHistoricalRoomReferences + 1),
     ]);
-    if (rooms.results.length > maxHistoricalRoomReferences || gate.results.length !== 1
+    if (!rooms || !gate?.results[0] || rooms.results.length > maxHistoricalRoomReferences || gate.results.length !== 1
       || rooms.results.some(row => typeof row.code !== "string" || normalizePairCode(row.code) !== row.code)) return null;
     const related = rooms.results.filter(row => this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${row.code}`)));
     return { ready: gate.results[0].ready === 1, retained: related.length > 0, active: related.some(row => row.active === 1) };
@@ -675,7 +675,7 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   private async create(body: Record<string, unknown>) {
-    const code = normalizePairCode(String(body.code ?? ""));
+    const code = normalizePairCode(String(body['code'] ?? ""));
     if (!code) return json({ error: "invalid_code" }, 400);
     if (pairingCreationPaused(this.env) || this.env.PAIR_ADMISSION_PROTOTYPE === "true") return pairingCreationUnavailable();
     const retained = await this.env.DB.prepare(`
@@ -693,7 +693,7 @@ export class PairingRoom extends DurableObject<Env> {
       phrase: createConfirmationPhrase(),
       expiresAt: Date.now() + PAIR_TTL_MS,
       status: "pending",
-      web: { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body.label, "このブラウザ"), confirmed: false }
+      web: { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body['label'], "このブラウザ"), confirmed: false }
     };
     const created = await this.ctx.storage.transaction(async (transaction) => {
       if (pairingCreationPaused(this.env) || this.env.PAIR_ADMISSION_PROTOTYPE === "true") return "paused";
@@ -799,8 +799,8 @@ export class PairingRoom extends DurableObject<Env> {
       "SELECT legacy_claims_closed FROM mobile_enrollment_retention WHERE singleton = 1",
     ).first<number>("legacy_claims_closed");
     if (closed === 1) return json({ error: "expired" }, 410);
-    const existingId = typeof body.mobileReceiverId === "string" ? body.mobileReceiverId : "";
-    const existingToken = typeof body.mobileToken === "string" ? body.mobileToken : "";
+    const existingId = typeof body['mobileReceiverId'] === "string" ? body['mobileReceiverId'] : "";
+    const existingToken = typeof body['mobileToken'] === "string" ? body['mobileToken'] : "";
     let token: string;
     if (existingId || existingToken) {
       if (!existingId || !existingToken) return json({ error: "unauthorized" }, 401);
@@ -810,13 +810,14 @@ export class PairingRoom extends DurableObject<Env> {
       session.mobile = { id: existing.id, tokenHash: existing.token_hash, label: existing.label, confirmed: false };
     } else {
       token = createOpaqueToken();
-      session.mobile = { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body.label, "このスマホ"), confirmed: false };
+      session.mobile = { id: crypto.randomUUID(), tokenHash: await hashToken(token), label: validateLabel(body['label'], "このスマホ"), confirmed: false };
     }
+    const mobile = session.mobile;
     const saved = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
       if (current?.status !== "pending" || current.web.id !== session.web.id || current.expiresAt <= Date.now()) return "expired";
       if (current.mobile) return "already_claimed";
-      current.mobile = session.mobile;
+      current.mobile = mobile;
       await transaction.put(this.sessionKey, current);
       return "claimed";
     });
@@ -830,16 +831,16 @@ export class PairingRoom extends DurableObject<Env> {
     if (!stored) return json({ error: "not_found" }, 404);
     const authenticated = await this.authorizeSessionReceiver(stored, body);
     if (!authenticated) return json({ error: "unauthorized" }, 401);
-    if (body.role === "mobile") {
+    if (body['role'] === "mobile") {
       const blocked = await rejectMobileRelease(this.env);
       if (blocked) return blocked;
     }
-    if (attemptDoesNotMatch(this.env, body.attemptId, stored.web.id)) {
+    if (attemptDoesNotMatch(this.env, body['attemptId'], stored.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
     const session = await this.ctx.storage.transaction(async (transaction) => {
       const current = await transaction.get<PairSession>(this.sessionKey);
-      const receiver = body.role === "web" ? current?.web : current?.mobile;
+      const receiver = body['role'] === "web" ? current?.web : current?.mobile;
       if (!current || current.web.id !== stored.web.id || receiver?.id !== authenticated.id) return null;
       if (current.status === "paired") return current;
       const now = Date.now();
@@ -965,7 +966,7 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   private async createHandoff(body: Record<string, unknown>) {
-    const data = validatePayload(body.data);
+    const data = validatePayload(body['data']);
     if (!data) return json({ error: "invalid_payload" }, 400);
     const policy = await mobileReleaseDecision(this.env);
     if (policy.status !== "allowed") return mobileReleaseDenial(policy);
@@ -974,7 +975,7 @@ export class PairingRoom extends DurableObject<Env> {
     const saved = await this.ctx.storage.transaction(async (transaction) => {
       const session = await transaction.get<PairSession>(this.sessionKey);
       if (!session || session.status !== "paired" || !session.mobile) return { error: "not_paired", status: 409 } as const;
-      if (body.senderId !== session.mobile.id) return { error: "unauthorized", status: 401 } as const;
+      if (body['senderId'] !== session.mobile.id) return { error: "unauthorized", status: 401 } as const;
       const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
       const active = current.filter((item) => item.expiresAt > now);
       if (active.length >= MAX_RETAINED_HANDOFFS || active.filter((item) => !item.acknowledgedAt).length >= MAX_PENDING_HANDOFFS) {
@@ -1021,7 +1022,7 @@ export class PairingRoom extends DurableObject<Env> {
   private async acknowledgeHandoff(request: Request, body: Record<string, unknown>) {
     const session = await this.getSession();
     if (!session || session.status !== "paired") return json({ error: "not_paired" }, 409);
-    const eventId = typeof body.eventId === "string" ? body.eventId : "";
+    const eventId = typeof body['eventId'] === "string" ? body['eventId'] : "";
     if (!eventId) return json({ error: "invalid_request" }, 400);
     const connectorId = request.headers.get("x-qr-connector-id") ?? "";
     if (connectorId) {
@@ -1053,8 +1054,8 @@ export class PairingRoom extends DurableObject<Env> {
   private async handoffStatus(body: Record<string, unknown>) {
     const session = await this.getSession();
     if (!session || session.status !== "paired" || !session.mobile) return json({ error: "not_paired" }, 409);
-    if (body.senderId !== session.mobile.id) return json({ error: "unauthorized" }, 401);
-    const eventId = typeof body.eventId === "string" ? body.eventId : "";
+    if (body['senderId'] !== session.mobile.id) return json({ error: "unauthorized" }, 401);
+    const eventId = typeof body['eventId'] === "string" ? body['eventId'] : "";
     if (!eventId) return json({ error: "invalid_request" }, 400);
     const event = (await this.getEvents()).find((item) => item.id === eventId);
     if (!event || event.expiresAt <= Date.now()) return json({ status: "expired", eventId });
@@ -1069,11 +1070,11 @@ export class PairingRoom extends DurableObject<Env> {
     }
     const receiver = await this.authorizeSessionReceiver(session, body);
     if (!receiver) return json({ error: "unauthorized" }, 401);
-    if (body.role === "mobile") {
+    if (body['role'] === "mobile") {
       const blocked = await rejectMobileRelease(this.env);
       if (blocked) return blocked;
     }
-    if (!expected && attemptDoesNotMatch(this.env, body.attemptId, session.web.id)) {
+    if (!expected && attemptDoesNotMatch(this.env, body['attemptId'], session.web.id)) {
       return json({ error: "pair_attempt_changed" }, 409);
     }
     const revoking = await this.ctx.storage.transaction(async (transaction) => {
@@ -1185,7 +1186,7 @@ export class PairingRoom extends DurableObject<Env> {
           || current.web.id !== owner.receiverId || current.web.tokenHash !== digest
           || this.webSocketCount() > webSocketRoomLimit) return webSocketUnavailable();
 
-      const [client, server] = Object.values(new WebSocketPair());
+      const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server, ["web", owner.id]);
       acceptedSocket = server;
       server.serializeAttachment({ role: "web", leaseId: owner.id, code: owner.code } satisfies WebAttachment);
@@ -1224,7 +1225,7 @@ export class PairingRoom extends DurableObject<Env> {
     return new Response(null, { status: 204 });
   }
 
-  async webSocketClose(socket: WebSocket) {
+  override async webSocketClose(socket: WebSocket) {
     const attachment = socket.deserializeAttachment() as WebAttachment | null;
     if (attachment?.role !== "web" || !attachment.leaseId || !attachment.code) return;
     if (socket.readyState === WebSocket.CLOSED) {
@@ -1234,7 +1235,7 @@ export class PairingRoom extends DurableObject<Env> {
     }
   }
 
-  async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
+  override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer) {
     this.closeLegacyWebSockets();
     if (typeof message !== "string") return socket.close(1003, "text only");
     const attachment = socket.deserializeAttachment() as ConnectorAttachment | WebAttachment | null;
@@ -1323,12 +1324,12 @@ export class PairingRoom extends DurableObject<Env> {
       return json({ error: "connector_already_connected" }, 409);
     }
     const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair);
+    const { 0: client, 1: server } = pair;
     this.ctx.acceptWebSocket(server, ["connector"]);
     server.serializeAttachment({ role: "connector", connectorId, receiverId: current.web.id, extensionId: connector.extension_id, activityAt: now } satisfies ConnectorAttachment);
     server.send(JSON.stringify({ type: "state", status: session.status }));
     const protocol = request.headers.get("sec-websocket-protocol")?.split(",").map((value) => value.trim()).find((value) => value.startsWith(CONNECTOR_PROTOCOL_PREFIX));
-    return new Response(null, { status: 101, headers: protocol ? { "sec-websocket-protocol": protocol } : undefined, webSocket: client });
+    return new Response(null, { status: 101, ...(protocol ? { headers: { "sec-websocket-protocol": protocol } } : {}), webSocket: client });
   }
 
   private liveConnectorSockets(now: number) {
@@ -1423,8 +1424,8 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   private async authorizeSessionReceiver(session: PairSession, body: Record<string, unknown>) {
-    const role = body.role as ReceiverRole;
-    const token = typeof body.token === "string" ? body.token : "";
+    const role = body['role'];
+    const token = typeof body['token'] === "string" ? body['token'] : "";
     const receiver = role === "web" ? session.web : role === "mobile" ? session.mobile : undefined;
     return receiver && receiver.tokenHash === await hashToken(token) ? receiver : null;
   }
@@ -1478,7 +1479,7 @@ export class PairingRoom extends DurableObject<Env> {
           AND p.revoked_at IS NULL AND w.revoked_at IS NULL AND m.revoked_at IS NULL`)
         .bind(session.code, session.web.id, session.web.tokenHash, mobile.id, mobile.tokenHash)
     ]);
-    return results[2].results.length === 1;
+    return results[2]?.results.length === 1;
   }
 
   private async getSession() { return (await this.ctx.storage.get<PairSession>(this.sessionKey)) ?? null; }
@@ -1629,12 +1630,12 @@ export default {
     if (request.method === "POST" && url.pathname === "/api/v1/pairs") {
       const payload = await request.json<unknown>().catch(() => null);
       const body = payload && typeof payload === "object" && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
-      if (body.receiver === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
+      if (body['receiver'] === "extension") return withCors(json({ error: "extension_pairing_removed" }, 410), request);
       if (admissionEpoch !== undefined) {
         let invitation: string | undefined;
         if (invitationRequired) {
           try {
-            const digest = await invitationDigest(body.invitation);
+            const digest = await invitationDigest(body['invitation']);
             if (!digest || !await isUsablePairInvitation(env.DB, digest)) {
               return withCors(json({ error: "pair_invitation_required" }, 403), request);
             }
@@ -1648,10 +1649,10 @@ export default {
         const hostname = env.PAIRING_TURNSTILE_HOSTNAME?.trim();
         if (!siteKey || !secret || !hostname) return withCors(pairingCreationUnavailable(), request);
         const challengeRequired = () => withCors(json({ error: "pairing_proof_required", siteKey }, 428), request);
-        if (!hasPairAdmissionProof(body.proof)) return challengeRequired();
+        if (!hasPairAdmissionProof(body['proof'])) return challengeRequired();
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         if (!await consumeRate(env, ip)) return withCors(json({ error: "rate_limited" }, 429), request);
-        const proof = await verifyPairAdmissionProof(body.proof, { secret, hostname });
+        const proof = await verifyPairAdmissionProof(body['proof'], { secret, hostname });
         if (proof.status === "unavailable") return withCors(pairingCreationUnavailable(), request);
         if (proof.status === "invalid") return challengeRequired();
         return createReservedWebPair(request, env, body, admissionEpoch, proof, invitation);
@@ -1665,7 +1666,7 @@ export default {
     }
 
     if (match) {
-      const code = normalizePairCode(match[1]);
+      const code = normalizePairCode(match[1] ?? "");
       if (!code) return withCors(json({ error: "invalid_code" }, 400), request);
       const action = match[2] ?? "status";
       const webToken = cookieValue(request, `qr_pair_${code}`);
@@ -1753,7 +1754,7 @@ export default {
         headers.set("content-type", "application/json");
       }
       const room = pairStub(env, code);
-      const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody });
+      const forwarded = new Request(forwardUrl, { method: request.method, headers, body: forwardedBody ?? null });
       const revokeRequest = action === "revoke" && request.method === "POST" ? forwarded.clone() : null;
       const response = await room.fetch(forwarded);
       if (response.status === 404 && ((action === "status" && request.method === "GET") || revokeRequest)) {
@@ -1828,7 +1829,7 @@ function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pai
   }
 
   if (!pair) return json({ error: "not_found" }, 404);
-  const code = normalizePairCode(pair[1]);
+  const code = normalizePairCode(pair[1] ?? "");
   if (!code) return json({ error: "invalid_code" }, 400);
 
   switch (pair[2]) {
@@ -1860,7 +1861,7 @@ function checkPairingJsonRequest(request: Request, url: URL): Response | null {
     return json({ error: "forbidden_origin" }, 403);
   }
 
-  const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   return mediaType === "application/json" ? null : json({ error: "unsupported_media_type" }, 415);
 }
 
@@ -1903,7 +1904,7 @@ async function sendHandoff(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   if (!token || !body) return json({ error: "unauthorized" }, 401);
-  const data = validatePayload(body.data);
+  const data = validatePayload(body['data']);
   if (!data) return json({ error: "invalid_request" }, 400);
   const tokenHash = await hashToken(token);
   const receiver = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(tokenHash).first<{ id: string }>();
@@ -1927,13 +1928,13 @@ async function sendHandoff(request: Request, env: Env) {
 async function handoffStatuses(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  if (!token || !body || !Array.isArray(body.handoffs) || body.handoffs.length === 0 || body.handoffs.length > MAX_ACTIVE_PAIRINGS) return json({ error: "invalid_request" }, 400);
+  if (!token || !body || !Array.isArray(body['handoffs']) || body['handoffs'].length === 0 || body['handoffs'].length > MAX_ACTIVE_PAIRINGS) return json({ error: "invalid_request" }, 400);
   const mobile = await env.DB.prepare("SELECT id FROM receivers WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(await hashToken(token)).first<{ id: string }>();
   if (!mobile) return json({ error: "unauthorized" }, 401);
-  const tracked = await Promise.all(body.handoffs.map(async (value) => {
+  const tracked = await Promise.all(body['handoffs'].map(async (value) => {
     const item = value && typeof value === "object" ? value as Record<string, unknown> : {};
-    const code = typeof item.code === "string" ? normalizePairCode(item.code) : null;
-    const eventId = typeof item.eventId === "string" ? item.eventId : "";
+    const code = typeof item['code'] === "string" ? normalizePairCode(item['code']) : null;
+    const eventId = typeof item['eventId'] === "string" ? item['eventId'] : "";
     if (!code || !eventId) return null;
     const membership = await env.DB.prepare("SELECT id FROM pairings WHERE id = ? AND mobile_receiver_id = ? AND revoked_at IS NULL").bind(code, mobile.id).first<{ id: string }>();
     if (!membership) return { code, eventId, status: "expired" as const };
@@ -1951,7 +1952,7 @@ async function updateMobileLabel(request: Request, env: Env) {
   const token = bearerToken(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
   if (!token || !body) return json({ error: "unauthorized" }, 401);
-  const label = validateLabel(body.label, "");
+  const label = validateLabel(body['label'], "");
   if (!label) return json({ error: "invalid_label" }, 400);
   const result = await env.DB.prepare("UPDATE receivers SET label = ? WHERE token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL").bind(label, await hashToken(token)).run();
   return result.meta.changes === 1 ? json({ label }) : json({ error: "unauthorized" }, 401);
@@ -1976,7 +1977,7 @@ async function saveWebPushSubscription(request: Request, env: Env, code: string,
   if (!membership) return json({ error: "unauthorized" }, 401);
   if (!await consumeRate(env, `subscription:receiver:${membership.receiverId}`)) return json({ error: "rate_limited" }, 429);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  const subscription = parsePushSubscription(body?.subscription);
+  const subscription = parsePushSubscription(body?.['subscription']);
   if (!subscription) return json({ error: "invalid_subscription" }, 400);
   if (!await saveWebPushChannel(env, code, membership.receiverId, subscription)) return json({ error: "push_subscription_unavailable" }, 409);
   return json({ status: "subscribed" }, 201);
@@ -1986,10 +1987,10 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  const extensionId = typeof body?.extensionId === "string" ? body.extensionId : "";
+  const extensionId = typeof body?.['extensionId'] === "string" ? body['extensionId'] : "";
   const approvedExtension = approvedConnectorExtension(env);
   const direct = approvedExtension !== null;
-  if (!isExtensionId(extensionId) || (direct && body?.delivery !== CONNECTOR_LINK_PROTOCOL)) {
+  if (!isExtensionId(extensionId) || (direct && body?.['delivery'] !== CONNECTOR_LINK_PROTOCOL)) {
     return json({ error: "invalid_extension" }, 400);
   }
   if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
@@ -2000,7 +2001,7 @@ async function createConnectorLink(request: Request, env: Env, code: string, web
     SELECT ?1, r.id, p.id, ?4, ?5, ?6 FROM pairings p JOIN receivers r ON r.id = p.web_receiver_id
     WHERE p.id = ?3 AND r.id = ?2 AND p.revoked_at IS NULL AND r.kind = 'web' AND r.revoked_at IS NULL`)
     .bind(await hashToken(token), membership.receiverId, code, extensionId, now + CONNECTOR_LINK_TTL_MS, now).run();
-  if (inserted.meta.changes !== 1) return json({ error: "unauthorized" }, 401);
+  if (inserted?.meta.changes !== 1) return json({ error: "unauthorized" }, 401);
   return json({ token, delivery: direct ? CONNECTOR_LINK_PROTOCOL : "page-bridge", expiresAt: now + CONNECTOR_LINK_TTL_MS });
 }
 
@@ -2022,7 +2023,7 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
   const membership = await webMembership(env, code, webToken);
   if (!membership) return json({ error: "unauthorized" }, 401);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  const extensionId = typeof body?.extensionId === "string" ? body.extensionId : "";
+  const extensionId = typeof body?.['extensionId'] === "string" ? body['extensionId'] : "";
   if (!isExtensionId(extensionId)) return json({ error: "invalid_extension" }, 400);
   const now = Date.now();
   await env.DB.batch([
@@ -2037,9 +2038,9 @@ async function disconnectConnector(request: Request, env: Env, code: string, web
 async function claimExtensionConnector(request: Request, env: Env) {
   const extensionId = extensionOriginId(request);
   const body = await request.json<Record<string, unknown>>().catch(() => null);
-  const token = typeof body?.token === "string" ? body.token : "";
-  const subscription = parsePushSubscription(body?.subscription);
-  if (!extensionId || !token || !subscription || body?.extensionId !== extensionId) return json({ error: "unauthorized" }, 401);
+  const token = typeof body?.['token'] === "string" ? body['token'] : "";
+  const subscription = parsePushSubscription(body?.['subscription']);
+  if (!extensionId || !token || !subscription || body?.['extensionId'] !== extensionId) return json({ error: "unauthorized" }, 401);
   const approvedExtension = approvedConnectorExtension(env);
   const direct = approvedExtension !== null;
   if (direct && extensionId !== approvedExtension) return json({ error: "unapproved_extension" }, 403);
@@ -2063,7 +2064,7 @@ async function claimExtensionConnector(request: Request, env: Env) {
     env.DB.prepare(`INSERT INTO receiver_delivery_channels (id, receiver_id, connector_id, kind, endpoint, p256dh, auth, created_at, updated_at) SELECT ?4, receiver_id, ?5, 'extension_push', ?6, ?7, ?8, ?2, ?2 FROM (${eligibleLink})`).bind(tokenHash, now, extensionId, crypto.randomUUID(), connectorId, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth),
     env.DB.prepare(`UPDATE connector_link_tokens SET used_at = ?2 WHERE token_hash = ?1 AND EXISTS (${eligibleLink})`).bind(tokenHash, now, extensionId)
   ]);
-  if (inserted.meta.changes !== 1) return json({ error: "link_expired" }, 410);
+  if (inserted?.meta.changes !== 1) return json({ error: "link_expired" }, 410);
   return json({ connector: { id: connectorId, token: connectorToken, code: link.pairing_id, extensionId } }, 201);
 }
 
@@ -2098,10 +2099,11 @@ async function receiverIdFromPair(env: Env, code: string) {
 function parsePushSubscription(value: unknown): PushSubscriptionInput | null {
   if (!value || typeof value !== "object") return null;
   const item = value as Record<string, unknown>;
-  const endpoint = typeof item.endpoint === "string" ? item.endpoint : "";
-  const keys = item.keys as Record<string, unknown> | undefined;
-  if (!approvedPushEndpoint(endpoint) || !keys || typeof keys.p256dh !== "string" || typeof keys.auth !== "string" || keys.p256dh.length > 1024 || keys.auth.length > 512) return null;
-  return { endpoint, keys: { p256dh: keys.p256dh, auth: keys.auth } };
+  const endpoint = typeof item['endpoint'] === "string" ? item['endpoint'] : "";
+  const keys = item['keys'];
+  if (!keys || typeof keys !== "object" || !("p256dh" in keys) || !("auth" in keys)) return null;
+  if (!approvedPushEndpoint(endpoint) || typeof keys['p256dh'] !== "string" || typeof keys['auth'] !== "string" || keys['p256dh'].length > 1024 || keys['auth'].length > 512) return null;
+  return { endpoint, keys: { p256dh: keys['p256dh'], auth: keys['auth'] } };
 }
 
 function isOpaqueToken(value: string) { return /^[A-Za-z0-9_-]{43}$/.test(value); }
@@ -2122,7 +2124,7 @@ async function finishLegacyRevocation(env: Env, code: string, room: DurableObjec
   if (status !== "revoked" || typeof attemptId !== "string" || typeof receiverId !== "string"
     || (role === "web" && attemptId !== receiverId)) return false;
   return revokePersistedPair(env, code, {
-    webId: attemptId, mobileId: role === "mobile" ? receiverId : undefined, requestedAt: Date.now(),
+    webId: attemptId, ...(role === "mobile" ? { mobileId: receiverId } : {}), requestedAt: Date.now(),
   });
 }
 
@@ -2139,7 +2141,7 @@ async function revokePersistedPair(env: Env, code: string, generation: { webId: 
     env.DB.prepare(`UPDATE receivers SET revoked_at = ?4 WHERE id = (${pair}) AND revoked_at IS NULL`).bind(...identity, now),
     env.DB.prepare(`SELECT id FROM pairings WHERE ${match} AND revoked_at IS NOT NULL`).bind(...identity),
   ]);
-  return results[5].results.length === 1;
+  return results[5]?.results.length === 1;
 }
 
 async function reservedPairStatus(request: Request, env: Env, slot: AdmissionSlotLookup, webToken: string): Promise<Response> {
@@ -2170,13 +2172,13 @@ async function claimReservedPair(request: Request, env: Env, slot: AdmissionSlot
   if (slot.expiresAt <= Date.now()) return json({ error: "expired" }, 410);
   if (slot.mobileId) return json({ error: "already_claimed" }, 409);
   const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
-  const existingId = typeof body.mobileReceiverId === "string" ? body.mobileReceiverId : "";
-  const existingToken = typeof body.mobileToken === "string" ? body.mobileToken : "";
+  const existingId = typeof body['mobileReceiverId'] === "string" ? body['mobileReceiverId'] : "";
+  const existingToken = typeof body['mobileToken'] === "string" ? body['mobileToken'] : "";
   if (Boolean(existingId) !== Boolean(existingToken)) return json({ error: "unauthorized" }, 401);
   const token = existingToken || createOpaqueToken();
   const tokenHash = await hashToken(token);
   let id = crypto.randomUUID() as string;
-  let label = validateLabel(body.label, "このスマホ");
+  let label = validateLabel(body['label'], "このスマホ");
   if (existingId) {
     const saved = await env.DB.prepare(
       "SELECT id, label FROM receivers WHERE id = ? AND token_hash = ? AND kind = 'mobile' AND revoked_at IS NULL",
@@ -2198,16 +2200,16 @@ async function claimReservedPair(request: Request, env: Env, slot: AdmissionSlot
 async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSlot, webToken: string): Promise<Response> {
   const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
   const useCookie = webToken && !bearerToken(request);
-  const role = useCookie ? "web" : body.role;
+  const role = useCookie ? "web" : body['role'];
   if (role !== "web" && role !== "mobile") return json({ error: "unauthorized" }, 401);
-  const token = useCookie ? webToken : typeof body.token === "string" ? body.token : "";
+  const token = useCookie ? webToken : typeof body['token'] === "string" ? body['token'] : "";
   const digest = await hashToken(token);
   if (!token || digest !== (role === "web" ? slot.tokenHash : slot.mobileHash)) return json({ error: "unauthorized" }, 401);
   if (role === "mobile") {
     const blocked = await rejectMobileRelease(env);
     if (blocked) return blocked;
   }
-  const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
+  const attemptId = body['attemptId'] ?? request.headers.get("x-qr-pair-attempt");
   if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   const result = await confirmAdmissionSlot(env.DB, slot, role, digest, MAX_ACTIVE_PAIRINGS, PAIR_PERSIST_RETRY_MS)
     .catch((error: unknown) => {
@@ -2233,9 +2235,9 @@ async function confirmReservedPair(request: Request, env: Env, slot: AdmissionSl
 async function revokeReservedPair(request: Request, env: Env, slot: AdmissionSlot, webToken: string): Promise<Response> {
   const body = await request.json<Record<string, unknown>>().catch((): Record<string, unknown> => ({}));
   const useCookie = webToken && !bearerToken(request);
-  const role = useCookie ? "web" : body.role;
+  const role = useCookie ? "web" : body['role'];
   if (role !== "web" && role !== "mobile") return json({ error: "unauthorized" }, 401);
-  const token = useCookie ? webToken : typeof body.token === "string" ? body.token : "";
+  const token = useCookie ? webToken : typeof body['token'] === "string" ? body['token'] : "";
   if (!token || await hashToken(token) !== (role === "web" ? slot.tokenHash : slot.mobileHash)) {
     return json({ error: "unauthorized" }, 401);
   }
@@ -2243,7 +2245,7 @@ async function revokeReservedPair(request: Request, env: Env, slot: AdmissionSlo
     const blocked = await rejectMobileRelease(env);
     if (blocked) return blocked;
   }
-  const attemptId = body.attemptId ?? request.headers.get("x-qr-pair-attempt");
+  const attemptId = body['attemptId'] ?? request.headers.get("x-qr-pair-attempt");
   if (attemptDoesNotMatch(env, attemptId, slot.receiverId)) return json({ error: "pair_attempt_changed" }, 409);
   if (!slot.mobileId || slot.webConfirmed !== 1 || slot.mobileConfirmed !== 1) return json({ error: "not_paired" }, 409);
   const identity: RoomInitialization = {
@@ -2303,7 +2305,7 @@ async function createReservedWebPair(
       const expiresAt = Date.now() + PAIR_TTL_MS;
       const reserved = await reservePendingWebPair(env.DB, epoch, {
         code, receiverId, phrase, expiresAt, tokenHash: await hashToken(token),
-        label: validateLabel(body.label, "このブラウザ"),
+        label: validateLabel(body['label'], "このブラウザ"),
       }, proof, invitation);
       if (reserved) return withPairCookie(json({ code, phrase, expiresAt, receiverId, attemptId: receiverId, token }), request, code);
     }
@@ -2347,9 +2349,9 @@ async function retiredPairResponse(env: Env, code: string, request: Request, web
   const bearer = bearerToken(request);
   const body = revoke ? await revoke.json<Record<string, unknown>>().catch(() => null) : null;
   if (revoke && !body) return null;
-  const role = body ? body.role : bearer ? request.headers.get("x-qr-role") : "web";
-  const token = body ? body.token : bearer || webToken;
-  const attemptId = body?.attemptId ?? request.headers.get("x-qr-pair-attempt");
+  const role = body ? body['role'] : bearer ? request.headers.get("x-qr-role") : "web";
+  const token = body ? body['token'] : bearer || webToken;
+  const attemptId = body?.['attemptId'] ?? request.headers.get("x-qr-pair-attempt");
   if ((role !== "web" && role !== "mobile") || typeof token !== "string" || !token
       || (attemptId !== null && typeof attemptId !== "string")) return null;
   const retired = await retiredPairForCredential(env.DB, code, role, token, attemptId);

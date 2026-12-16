@@ -18,7 +18,9 @@ export async function drainLegacyWebSockets(
   let last = current;
   for (const [index, answer] of answers.entries()) {
     if (answer.status !== "fulfilled" || !answer.value) break;
-    last = rooms.results[index].id;
+    const room = rooms.results[index];
+    if (!room) break;
+    last = room.id;
   }
   if (rooms.results.length === 0 || last !== current) {
     await db.prepare("UPDATE web_socket_legacy_rollout SET last_code = ?, completed = ? WHERE singleton = 1 AND completed = 0 AND last_code = ?")

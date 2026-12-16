@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { expect, it, vi } from "vitest";
 import { pairAdmissionProofAction, verifyPairAdmissionProof } from "../src/pair-admission-proof";
 import { hashToken } from "../src/protocol";
@@ -18,7 +19,7 @@ it("verifies an ordinary proof and returns its bound digest and expiry", async (
     status: "verified", digest: await hashToken(proof), expiresAt: Date.parse("2026-12-04T10:04:00Z"),
   });
   expect(request).toHaveBeenCalledOnce();
-  expect(new Request(...request.mock.calls[0]).redirect).toBe("manual");
+  expect(new Request(...requiredValue(request.mock.calls[0])).redirect).toBe("manual");
 });
 
 it("rejects absent or oversized proof before contacting the verifier", async () => {

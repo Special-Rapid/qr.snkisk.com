@@ -24,6 +24,7 @@ export function originOf(value: string | undefined): string | undefined {
   } catch {
     return;
   }
+  return undefined;
 }
 
 export async function verifiedOperator(request: Request, env: MobileReleaseAdminEnv): Promise<string | null> {
@@ -44,7 +45,7 @@ export async function verifiedOperator(request: Request, env: MobileReleaseAdmin
       algorithms: ["RS256"],
       requiredClaims: ["exp", "sub"],
     });
-    return payload.type === "app" && payload.sub === operator ? operator : null;
+    return payload['type'] === "app" && payload.sub === operator ? operator : null;
   } catch {
     return null;
   }
@@ -93,7 +94,7 @@ export async function handleMobileReleaseAdmin(
       return response;
     }
     if (request.headers.get("origin") !== origin) return json({ error: "forbidden_origin" }, 403);
-    const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+    const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
     const consoleForm = consoleRequested && mediaType === "application/x-www-form-urlencoded";
     if (!consoleForm && mediaType !== "application/json") return json({ error: "unsupported_media_type" }, 415);
     if (!request.body) return json({ error: "invalid_request" }, 400);

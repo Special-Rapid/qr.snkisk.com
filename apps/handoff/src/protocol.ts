@@ -23,8 +23,9 @@ export function createConfirmationPhrase(random = crypto.getRandomValues(new Uin
   let index = 0;
   while (words.length < 2) {
     const byte = index < random.length ? random[index++] : crypto.getRandomValues(new Uint8Array(1))[0];
-    const candidate = byte & 31;
-    if (candidate < WORDS.length) words.push(WORDS[candidate]);
+    if (byte === undefined) throw new Error("Random byte unavailable");
+    const word = WORDS[byte & 31];
+    if (word !== undefined) words.push(word);
   }
   return words.join("・");
 }

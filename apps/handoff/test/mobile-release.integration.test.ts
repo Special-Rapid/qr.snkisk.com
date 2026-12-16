@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { env, runInDurableObject, SELF } from "cloudflare:test";
 import { expect, it, vi } from "vitest";
 import receivers from "../migrations/0001_receivers_and_pairs.sql?raw";
@@ -165,9 +166,9 @@ it.skipIf(env.MOBILE_RELEASE_CONTROL_ENABLED !== "true")("pauses phone operation
               const connected = state.getWebSockets("web").filter(peer => peer.readyState === WebSocket.OPEN);
               expect(connected).toHaveLength(1);
               if (target === "connector") {
-                vi.spyOn(connected[0], "send").mockImplementationOnce(() => { throw new Error("fixture send failure"); });
+                vi.spyOn(requiredValue(connected[0]), "send").mockImplementationOnce(() => { throw new Error("fixture send failure"); });
               } else {
-                connected[0].close(1000, "fixture disconnect");
+                requiredValue(connected[0]).close(1000, "fixture disconnect");
               }
               return original(revision);
             });
@@ -187,7 +188,7 @@ it.skipIf(env.MOBILE_RELEASE_CONTROL_ENABLED !== "true")("pauses phone operation
               gate.mockImplementationOnce(async revision => {
                 const connected = state.getWebSockets("connector").filter(peer => peer.readyState === WebSocket.OPEN);
                 expect(connected).toHaveLength(1);
-                connected[0].close(1000, "fixture disconnect");
+                requiredValue(connected[0]).close(1000, "fixture disconnect");
                 return original(revision);
               });
             }

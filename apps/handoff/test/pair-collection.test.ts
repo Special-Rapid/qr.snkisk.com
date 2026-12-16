@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { beforeAll, beforeEach, expect, it } from "vitest";
+import { beforeAll, beforeEach, expect, it, vi } from "vitest";
 import receivers from "../migrations/0001_receivers_and_pairs.sql?raw";
 import channels from "../migrations/0002_delivery_channels.sql?raw";
 import admission from "../migrations/0003_pair_admission_slots.sql?raw";
@@ -82,4 +82,15 @@ it("does not reclaim a pair when durable initialization is still being reconcile
   await expect(collectRetiredPair(env.DB, retired, 200)).resolves.toBe(false);
   expect(await retained()).toEqual([{ resource: "pairings", retained: 1 }, { resource: "receivers", retained: 2 }]);
   expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM retired_pair_receipts").first<number>("count")).toBe(0);
+});
+
+it("does not report collection when the batch returns no result", async () => {
+  const batch = vi.spyOn(env.DB, "batch").mockResolvedValueOnce([]);
+  try {
+    const pair = { code: "AB2CD3", webId: "browser", mobileId: "phone", revokedAt: 1000 };
+    await expect(collectRetiredPair(env.DB, pair, 2000)).resolves.toBe(false);
+    expect(batch).toHaveBeenCalledOnce();
+  } finally {
+    batch.mockRestore();
+  }
 });

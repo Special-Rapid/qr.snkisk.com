@@ -25,7 +25,9 @@ function parseVersion(value: unknown): ReleaseVersion | null {
 
 function meetsMinimum(release: ReleaseVersion, minimum: ReleaseVersion): boolean {
   for (const [index, component] of release.entries()) {
-    if (component !== minimum[index]) return component > minimum[index];
+    const required = minimum[index];
+    if (required === undefined) return false;
+    if (component !== required) return component > required;
   }
   return true;
 }
@@ -44,25 +46,25 @@ export function evaluateMobileRelease(
 ): ReleaseDecision {
   const policy = readRecord(snapshot?.policy);
   const revision = snapshot?.currentRevision;
-  if (!policy || policy.schemaVersion !== 1
+  if (!policy || policy['schemaVersion'] !== 1
     || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1
-    || policy.revision !== revision
-    || typeof policy.expiresAt !== "number" || !Number.isSafeInteger(policy.expiresAt)
-    || !Number.isSafeInteger(now) || policy.expiresAt <= now) {
+    || policy['revision'] !== revision
+    || typeof policy['expiresAt'] !== "number" || !Number.isSafeInteger(policy['expiresAt'])
+    || !Number.isSafeInteger(now) || policy['expiresAt'] <= now) {
     return { status: "mobile_release_policy_unavailable" };
   }
 
-  if (policy.mode === "normal" || policy.mode === "maintenance") {
-    if (policy.minimumVersions !== undefined) return { status: "mobile_release_policy_unavailable" };
-    return { status: policy.mode === "normal" ? "allowed" : "mobile_maintenance", revision };
+  if (policy['mode'] === "normal" || policy['mode'] === "maintenance") {
+    if (policy['minimumVersions'] !== undefined) return { status: "mobile_release_policy_unavailable" };
+    return { status: policy['mode'] === "normal" ? "allowed" : "mobile_maintenance", revision };
   }
-  if (policy.mode !== "update_required") return { status: "mobile_release_policy_unavailable" };
+  if (policy['mode'] !== "update_required") return { status: "mobile_release_policy_unavailable" };
 
-  const minima = readRecord(policy.minimumVersions);
+  const minima = readRecord(policy['minimumVersions']);
   if (!minima) return { status: "mobile_release_policy_unavailable" };
-  const iosMinimum = minima.ios === null ? null : parseVersion(minima.ios);
-  const androidMinimum = minima.android === null ? null : parseVersion(minima.android);
-  if ((minima.ios !== null && !iosMinimum) || (minima.android !== null && !androidMinimum)
+  const iosMinimum = minima['ios'] === null ? null : parseVersion(minima['ios']);
+  const androidMinimum = minima['android'] === null ? null : parseVersion(minima['android']);
+  if ((minima['ios'] !== null && !iosMinimum) || (minima['android'] !== null && !androidMinimum)
     || (!iosMinimum && !androidMinimum)) {
     return { status: "mobile_release_policy_unavailable" };
   }

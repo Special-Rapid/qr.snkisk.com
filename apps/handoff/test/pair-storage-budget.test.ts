@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { env } from "cloudflare:test";
 import { expect, it } from "vitest";
 import receiversMigration from "../migrations/0001_receivers_and_pairs.sql?raw";
@@ -34,14 +35,14 @@ it("counts established records and keeps the last allocation atomic", async () =
   const results = await Promise.allSettled(names.map(enroll));
   const lost = results.findIndex(result => result.status === "rejected");
   expect(lost).toBeGreaterThanOrEqual(0);
-  const refusal = results[lost];
+  const refusal = requiredValue(results[lost]);
   expect(refusal.status === "rejected" && pairStorageAtCapacity(refusal.reason)).toBe(true);
-  expect(results[1 - lost].status).toBe("fulfilled");
+  expect(requiredValue(results[1 - lost]).status).toBe("fulfilled");
   expect(await env.DB.prepare("SELECT id FROM receivers WHERE id = ?").bind(names[lost]).first()).toBeNull();
   expect(await retained("pairings")).toBe(2);
   expect(await retained("receivers")).toBe(3);
 
-  await enroll(names[1 - lost]);
+  await enroll(requiredValue(names[1 - lost]));
   expect(await retained("pairings")).toBe(2);
   expect(await retained("receivers")).toBe(3);
   await env.DB.exec("UPDATE pairings SET revoked_at = 2 WHERE id = 'existing'");
@@ -50,7 +51,7 @@ it("counts established records and keeps the last allocation atomic", async () =
     env.DB.prepare("DELETE FROM pairings WHERE id = 'existing'"),
     env.DB.prepare("DELETE FROM receivers WHERE id = 'web-existing'"),
   ]);
-  await enroll(names[lost]);
+  await enroll(requiredValue(names[lost]));
   expect(await retained("pairings")).toBe(2);
   expect(await retained("receivers")).toBe(3);
 

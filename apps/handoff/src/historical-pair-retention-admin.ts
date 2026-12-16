@@ -33,7 +33,7 @@ export async function handleHistoricalPairRetention(
   if (!await verifiedOperator(request, env)) return json({ error: "forbidden" }, 403);
   if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   if (request.headers.get("origin") !== origin) return json({ error: "forbidden_origin" }, 403);
-  if (request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+  if (request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
     return json({ error: "unsupported_media_type" }, 415);
   }
   if (!request.body) return json({ error: "invalid_request" }, 400);
@@ -54,7 +54,8 @@ export async function handleHistoricalPairRetention(
   const counts = Object.fromEntries(categories.map(disposition => [disposition, 0]));
   for (const outcome of outcomes) {
     const disposition = outcome.status === "fulfilled" ? outcome.value : "unavailable";
-    counts[Object.hasOwn(counts, disposition) ? disposition : "unavailable"] += 1;
+    const key = Object.hasOwn(counts, disposition) ? disposition : "unavailable";
+    counts[key] = (counts[key] ?? 0) + 1;
   }
-  return json({ mode, counts }, counts.unavailable > 0 ? 503 : 200);
+  return json({ mode, counts }, (counts['unavailable'] ?? 0) > 0 ? 503 : 200);
 }
