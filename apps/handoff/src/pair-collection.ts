@@ -57,7 +57,7 @@ export async function collectRetiredPair(db: D1Database, pair: RetiredPair, expi
     db.prepare(`DELETE FROM pairings AS p WHERE ${identity} AND ${receipt}`).bind(...values),
     db.prepare(`DELETE FROM receivers WHERE id = ?2 AND kind = 'web' AND revoked_at IS NOT NULL AND ${receipt}`).bind(...values),
   ]);
-  return results[0].meta.changes === 1;
+  return results[0]?.meta.changes === 1;
 }
 
 export async function claimPairCollection(db: D1Database, pair: RetiredPair, now: number, retryAt: number): Promise<boolean> {

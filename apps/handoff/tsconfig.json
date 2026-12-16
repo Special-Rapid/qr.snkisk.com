@@ -1,6 +1,11 @@
 {
   "compilerOptions": {
     "noFallthroughCasesInSwitch": true,
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
     "target": "ES2022",
     "lib": ["ES2022"],
     "module": "ESNext",

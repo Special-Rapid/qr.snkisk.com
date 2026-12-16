@@ -8,9 +8,9 @@ export type PushSubscriptionRecord = {
 };
 
 export type VapidConfig = {
-  publicKey?: string;
-  privateKey?: string;
-  subject?: string;
+  publicKey?: string | undefined;
+  privateKey?: string | undefined;
+  subject?: string | undefined;
 };
 
 export type PushResult = { sent: true } | { sent: false; expired?: boolean };
@@ -80,7 +80,7 @@ export function createHandoffPushSender(client: PushClient = webpush, fetchReque
       const response = await fetchRequest(subscription.endpoint, {
         method: "POST",
         headers,
-        body: details.body ? new Uint8Array(details.body) : undefined,
+        body: details.body ? new Uint8Array(details.body) : null,
         redirect: "manual",
         signal: AbortSignal.timeout(timeout)
       });

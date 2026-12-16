@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { createScheduledController, env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import socketLeaseMigration from '../migrations/0005_web_socket_leases.sql?raw';
@@ -351,7 +352,7 @@ describe('handoff Worker integration', () => {
       const key = 'pair-session';
       const session = await state.storage.get<Record<string, unknown>>(key);
       expect(session).toMatchObject({ status: 'pending', web: { confirmed: true } });
-      expect(session?.mobile).toBeUndefined();
+      expect(session?.['mobile']).toBeUndefined();
       const expiresAt = Date.now() - 60_000;
       await state.storage.put(key, { ...session, expiresAt });
       await state.storage.deleteAlarm();
@@ -761,7 +762,7 @@ describe('handoff Worker integration', () => {
     }
     const outcomes = await Promise.all(pending.map(({ code }) => confirmMobile(code)));
     expect(outcomes.map(({ status }) => status).sort()).toEqual([200, 409]);
-    const rejected = pending[outcomes.findIndex(({ status }) => status === 409)];
+    const rejected = requiredValue(pending[outcomes.findIndex(({ status }) => status === 409)]);
     expect(await env.DB.prepare('SELECT id FROM receivers WHERE id = ?').bind(rejected.receiverId).first()).toBeNull();
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM pairings WHERE mobile_receiver_id = ? AND revoked_at IS NULL')
       .bind(mobile.receiverId).first('count')).toBe(20);
@@ -894,7 +895,7 @@ describe('handoff Worker integration', () => {
     expect(claimed.status).toBe(200);
     const mobile = await claimed.json<{ token: string; receiverId: string }>();
 
-    const webConfirmed = await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const webConfirmed = await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     expect((await webConfirmed.json() as { status: string }).status).toBe('pending');
 
     const mobileConfirmed = await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
@@ -902,35 +903,35 @@ describe('handoff Worker integration', () => {
 
     const renamed = await api('/api/v1/mobile/label', { method: 'POST', body: JSON.stringify({ label: 'Kenta の Android' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(renamed.json()).resolves.toEqual({ label: 'Kenta の Android' });
-    const namedWebStatus = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: webCookie! } });
+    const namedWebStatus = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: requiredValue(webCookie) } });
     await expect(namedWebStatus.json()).resolves.toMatchObject({ peerLabel: 'Kenta の Android' });
 
-    const connectorStatus = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
+    const connectorStatus = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: requiredValue(webCookie) } });
     expect(connectorStatus.status).toBe(200);
     await expect(connectorStatus.json()).resolves.toEqual({ connector: null });
     if (connectorDisabled) {
       const extensionId = env.APPROVED_CHROME_EXTENSION_ID;
       const link = await api(`/api/v1/pairs/${web.code}/connector-link`, {
-        method: 'POST', headers: { cookie: webCookie! },
+        method: 'POST', headers: { cookie: requiredValue(webCookie) },
         body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }),
       });
       expect(link.status).toBe(403);
       await expect(link.json()).resolves.toEqual({ error: 'connector_unavailable' });
     }
 
-    const socketResponse = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    const socketResponse = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } });
     expect(socketResponse.status).toBe(101);
     expect(socketResponse.webSocket).not.toBeNull();
     socketResponse.webSocket!.accept();
 
     const otherTabs = await Promise.all(Array.from({ length: 3 }, () =>
-      api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } }),
+      api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } }),
     ));
     for (const tab of otherTabs) {
       expect(tab.status).toBe(101);
       tab.webSocket!.accept();
     }
-    const waitForSlot = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    const waitForSlot = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } });
     expect(waitForSlot.status).toBe(429);
     expect(await env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total')).toBe(4);
     for (const tab of otherTabs) tab.webSocket!.close(1000);
@@ -939,7 +940,7 @@ describe('handoff Worker integration', () => {
       return env.DB.prepare('SELECT COUNT(*) AS total FROM web_socket_leases WHERE code = ?').bind(web.code).first('total');
     }).toBe(1);
     const mainLease = await env.DB.prepare('SELECT id FROM web_socket_leases WHERE code = ?').bind(web.code).first('id');
-    const replacement = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    const replacement = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } });
     expect(replacement.status).toBe(101);
     replacement.webSocket!.accept();
     const retired = new Promise<CloseEvent>(resolve => replacement.webSocket!.addEventListener('close', resolve, { once: true }));
@@ -959,26 +960,26 @@ describe('handoff Worker integration', () => {
 
     const denied = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`);
     expect(denied.status).toBe(401);
-    const deniedDirect = await api(`/api/v1/pairs/${web.code}/events?event=${handoff.handoffs[0].eventId}`);
+    const deniedDirect = await api(`/api/v1/pairs/${web.code}/events?event=${requiredValue(handoff.handoffs[0]).eventId}`);
     expect(deniedDirect.status).toBe(401);
 
-    const inbox = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: webCookie! } });
+    const inbox = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: requiredValue(webCookie) } });
     expect(inbox.status).toBe(200);
     await expect(inbox.json()).resolves.toMatchObject({ events: [{ data: 'example.com/from-phone', host: 'example.com', openUrl: 'https://example.com/from-phone' }] });
 
-    const directEvent = await api(`/api/v1/pairs/${web.code}/events?event=${handoff.handoffs[0].eventId}`, { headers: { cookie: webCookie! } });
+    const directEvent = await api(`/api/v1/pairs/${web.code}/events?event=${requiredValue(handoff.handoffs[0]).eventId}`, { headers: { cookie: requiredValue(webCookie) } });
     expect(directEvent.status).toBe(200);
-    await expect(directEvent.json()).resolves.toMatchObject({ events: [{ id: handoff.handoffs[0].eventId, openUrl: 'https://example.com/from-phone' }] });
+    await expect(directEvent.json()).resolves.toMatchObject({ events: [{ id: requiredValue(handoff.handoffs[0]).eventId, openUrl: 'https://example.com/from-phone' }] });
 
     const beforeAck = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(beforeAck.json()).resolves.toMatchObject({ total: 1, acknowledged: 0, pending: 1 });
-    const acknowledged = await api(`/api/v1/pairs/${web.code}/ack`, { method: 'POST', body: JSON.stringify({ eventId: handoff.handoffs[0].eventId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
-    await expect(acknowledged.json()).resolves.toMatchObject({ status: 'acknowledged', eventId: handoff.handoffs[0].eventId });
+    const acknowledged = await api(`/api/v1/pairs/${web.code}/ack`, { method: 'POST', body: JSON.stringify({ eventId: requiredValue(handoff.handoffs[0]).eventId }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
+    await expect(acknowledged.json()).resolves.toMatchObject({ status: 'acknowledged', eventId: requiredValue(handoff.handoffs[0]).eventId });
     const afterAck = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(afterAck.json()).resolves.toMatchObject({ total: 1, acknowledged: 1, pending: 0 });
 
     const subscribe = (endpoint: string) => api(`/api/v1/pairs/${web.code}/push-subscriptions`, {
-      method: 'POST', headers: { 'content-type': 'application/json', cookie: webCookie! },
+      method: 'POST', headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) },
       body: JSON.stringify({ subscription: { endpoint, keys: { p256dh: 'key', auth: 'auth' } } }),
     });
     expect((await subscribe('https://push.example.test/subscription')).status).toBe(400);
@@ -997,15 +998,15 @@ describe('handoff Worker integration', () => {
     });
     const fullQueue = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'hello' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(fullQueue.status).toBe(503);
-    const fullInbox = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: webCookie! } });
+    const fullInbox = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: requiredValue(webCookie) } });
     const { events: queued } = await fullInbox.json<{ events: Array<{ id: string }> }>();
     expect(queued.map(({ id }) => id)).toEqual(Array.from({ length: 64 }, (_, index) => `fixture-${index}`));
 
-    const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}' , headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}' , headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     expect(await revoked.json()).toEqual({ status: 'revoked' });
-    const inboxAfterRevoke = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: webCookie! } });
+    const inboxAfterRevoke = await api(`/api/v1/pairs/${web.code}/events?receiver=${web.receiverId}`, { headers: { cookie: requiredValue(webCookie) } });
     expect(inboxAfterRevoke.status).toBe(401);
-    const socketAfterRevoke = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    const socketAfterRevoke = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } });
     expect(socketAfterRevoke.status).toBe(401);
     const handoffAfterRevoke = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'https://example.com/after-revoke' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(handoffAfterRevoke.status).toBe(409);
@@ -1105,12 +1106,12 @@ describe('handoff Worker integration', () => {
     const webCookie = created.headers.get('set-cookie');
     const claimed = await api(`/api/v1/pairs/${web.code}/claim`, { method: 'POST', body: JSON.stringify({ label: 'Phone' }), headers: { 'content-type': 'application/json' } });
     const mobile = await claimed.json<{ token: string; receiverId: string }>();
-    await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
     expect(await revoked.json()).toEqual({ status: 'revoked' });
-    const status = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: webCookie! } });
+    const status = await api(`/api/v1/pairs/${web.code}/status`, { headers: { cookie: requiredValue(webCookie) } });
     expect(status.status).toBe(200);
     await expect(status.json()).resolves.toEqual({ status: 'revoked', code: web.code, attemptId: web.receiverId, receiverId: web.receiverId });
     const mobileHeaders = { authorization: `Bearer ${mobile.token}`, 'x-qr-role': 'mobile' };
@@ -1119,7 +1120,7 @@ describe('handoff Worker integration', () => {
       expect(current.status).toBe(200);
       await expect(current.json()).resolves.toEqual({ status: 'revoked', code: web.code, attemptId: web.receiverId, receiverId: mobile.receiverId });
     }
-    const socket = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: webCookie!, upgrade: 'websocket' } });
+    const socket = await api(`/api/v1/pairs/${web.code}/ws`, { headers: { cookie: requiredValue(webCookie), upgrade: 'websocket' } });
     expect(socket.status).toBe(401);
   });
 
@@ -1180,7 +1181,7 @@ describe('handoff Worker integration', () => {
     // Resume from the durable state left if D1 committed before the room saved its acknowledgement.
     await runInDurableObject(room, async (_instance, state) => {
       const session = await state.storage.get<Record<string, unknown>>('pair-session');
-      expect(session?.revokePersisted).toBe(true);
+      expect(session?.['revokePersisted']).toBe(true);
       await state.storage.put('pair-session', {
         ...session, revokePersisted: false, revokeRequestedAt: requestedAt, revokeRequestedBy: 'mobile',
       });
@@ -1267,7 +1268,7 @@ describe('handoff Worker integration', () => {
     const webCookie = created.headers.get('set-cookie');
     const claimed = await api(`/api/v1/pairs/${web.code}/claim`, { method: 'POST', body: JSON.stringify({ label: 'Phone' }), headers: { 'content-type': 'application/json' } });
     const mobile = await claimed.json<{ token: string; receiverId: string }>();
-    await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'web' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     await api(`/api/v1/pairs/${web.code}/confirm`, { method: 'POST', body: JSON.stringify({ role: 'mobile', token: mobile.token }), headers: { 'content-type': 'application/json' } });
 
     const extensionId = 'abcdefghijklmnopabcdefghijklmnop';
@@ -1275,7 +1276,7 @@ describe('handoff Worker integration', () => {
     const createLink = (selectedId: string, delivery?: string) => api(`/api/v1/pairs/${web.code}/connector-link`, {
       method: 'POST',
       body: JSON.stringify({ extensionId: selectedId, delivery }),
-      headers: { 'content-type': 'application/json', cookie: webCookie! },
+      headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) },
     });
     if (direct) {
       expect((await createLink(extensionId)).status).toBe(400);
@@ -1284,7 +1285,7 @@ describe('handoff Worker integration', () => {
       const beforeSwitch = await worker.fetch(new Request(`https://qr.test/api/v1/pairs/${web.code}/connector-link`, {
         method: 'POST',
         body: JSON.stringify({ extensionId }),
-        headers: { 'content-type': 'application/json', cookie: webCookie! },
+        headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) },
       }), { ...env, CONNECTOR_RUNTIME_V2: 'false' } as Parameters<typeof worker.fetch>[1]);
       expect(beforeSwitch.status).toBe(200);
       const { token: previousToken } = await beforeSwitch.json<{ token: string }>();
@@ -1309,7 +1310,7 @@ describe('handoff Worker integration', () => {
     const connector = await connectorClaim.json<{ connector: { id: string; token: string; code: string } }>();
     expect(connector.connector.code).toBe(web.code);
 
-    const status = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
+    const status = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: requiredValue(webCookie) } });
     await expect(status.json()).resolves.toMatchObject({ connector: { id: connector.connector.id, extensionId } });
     const health = await api(`/api/v1/pairs/${web.code}/connector-health?connector=${connector.connector.id}`, { headers: { authorization: `Bearer ${connector.connector.token}` } });
     expect(health.status).toBe(200);
@@ -1334,7 +1335,7 @@ describe('handoff Worker integration', () => {
     await runInDurableObject(room, async (instance, state) => {
       const sockets = state.getWebSockets('connector');
       expect(sockets).toHaveLength(2);
-      const overlapSocket = sockets[1];
+      const overlapSocket = requiredValue(sockets[1]);
       const transactions = vi.spyOn(state.storage, 'transaction');
       try {
         await Promise.all([
@@ -1361,9 +1362,10 @@ describe('handoff Worker integration', () => {
       const at = Date.now();
       const priorWrites = Array.from({ length: 4 }, (_, id) => ({ extensionId: `fixture-${id}`, at }));
       await state.storage.put('pair-session', { ...stored, connectorHeartbeatWrites: priorWrites });
-      const attachment = sockets[0].deserializeAttachment() as { heartbeatAttemptAt?: number };
-      sockets[0].serializeAttachment({ ...attachment, heartbeatAttemptAt: at - 20_000 });
-      await instance.webSocketMessage(sockets[0], 'ping');
+      const attachment: unknown = requiredValue(sockets[0]).deserializeAttachment();
+      if (!attachment || typeof attachment !== "object") throw new Error("Missing socket attachment");
+      requiredValue(sockets[0]).serializeAttachment({ ...attachment, heartbeatAttemptAt: at - 20_000 });
+      await instance.webSocketMessage(requiredValue(sockets[0]), 'ping');
       expect(await state.storage.get('pair-session')).toMatchObject({ connectorHeartbeatWrites: priorWrites });
       await state.storage.put('pair-session', {
         ...stored,
@@ -1384,7 +1386,7 @@ describe('handoff Worker integration', () => {
     const sent = await api('/api/v1/handoffs', { method: 'POST', body: JSON.stringify({ data: 'https://example.com/connector-event' }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     expect(sent.status).toBe(202);
     const handoff = await sent.json<{ handoffs: Array<{ eventId: string }> }>();
-    await expect(deliveredEvent).resolves.toBe(handoff.handoffs[0].eventId);
+    await expect(deliveredEvent).resolves.toBe(requiredValue(handoff.handoffs[0]).eventId);
     const connectorEvents = await api(`/api/v1/pairs/${web.code}/connector-events?connector=${connector.connector.id}`, { headers: { authorization: `Bearer ${connector.connector.token}` } });
     const { events } = await connectorEvents.json<{ events: Array<{ id: string; data: string }> }>();
     const handoffEvent = events.find((event) => event.data === 'https://example.com/connector-event');
@@ -1393,8 +1395,8 @@ describe('handoff Worker integration', () => {
     await expect(connectorEvent.json()).resolves.toMatchObject({ events: [{ id: handoffEvent!.id, data: 'https://example.com/connector-event' }] });
     const missingConnectorEvent = await api(`/api/v1/pairs/${web.code}/connector-events?connector=${connector.connector.id}&event=missing`, { headers: { authorization: `Bearer ${connector.connector.token}` } });
     await expect(missingConnectorEvent.json()).resolves.toEqual({ events: [] });
-    const connectorAck = await api(`/api/v1/pairs/${web.code}/ack?connector=${connector.connector.id}`, { method: 'POST', body: JSON.stringify({ eventId: handoff.handoffs[0].eventId }), headers: { 'content-type': 'application/json', authorization: `Bearer ${connector.connector.token}` } });
-    await expect(connectorAck.json()).resolves.toMatchObject({ status: 'acknowledged', eventId: handoff.handoffs[0].eventId });
+    const connectorAck = await api(`/api/v1/pairs/${web.code}/ack?connector=${connector.connector.id}`, { method: 'POST', body: JSON.stringify({ eventId: requiredValue(handoff.handoffs[0]).eventId }), headers: { 'content-type': 'application/json', authorization: `Bearer ${connector.connector.token}` } });
+    await expect(connectorAck.json()).resolves.toMatchObject({ status: 'acknowledged', eventId: requiredValue(handoff.handoffs[0]).eventId });
     const connectorReceipt = await api('/api/v1/handoffs/status', { method: 'POST', body: JSON.stringify({ handoffs: handoff.handoffs }), headers: { 'content-type': 'application/json', authorization: `Bearer ${mobile.token}` } });
     await expect(connectorReceipt.json()).resolves.toMatchObject({ total: 1, acknowledged: 1 });
 
@@ -1508,7 +1510,7 @@ describe('handoff Worker integration', () => {
       });
       expect(result.status).toBe(202);
       const { handoffs } = await result.json<{ handoffs: Array<{ eventId: string }> }>();
-      await expect(Promise.all(deliveries)).resolves.toEqual(Array(deliveries.length).fill(handoffs[0].eventId));
+      await expect(Promise.all(deliveries)).resolves.toEqual(Array(deliveries.length).fill(requiredValue(handoffs[0]).eventId));
     }
 
     await runInDurableObject(room, async (instance, state) => {
@@ -1531,13 +1533,13 @@ describe('handoff Worker integration', () => {
       }
     });
 
-    const oldLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const oldLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     const pending = await oldLink.json<{ token: string }>();
-    const disconnected = await api(`/api/v1/pairs/${web.code}/connector-disconnect`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const disconnected = await api(`/api/v1/pairs/${web.code}/connector-disconnect`, { method: 'POST', body: JSON.stringify({ extensionId }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     expect(disconnected.status).toBe(200);
     const rejectedAfterDisconnect = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: pending.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(rejectedAfterDisconnect.status).toBe(410);
-    const afterDisconnect = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: webCookie! } });
+    const afterDisconnect = await api(`/api/v1/pairs/${web.code}/connector-status`, { headers: { cookie: requiredValue(webCookie) } });
     if (legacyPeer) {
       const status = await afterDisconnect.json<{ connector: { id: string } | null }>();
       expect(status.connector).not.toBeNull();
@@ -1546,14 +1548,14 @@ describe('handoff Worker integration', () => {
       await expect(afterDisconnect.json()).resolves.toEqual({ connector: null });
     }
 
-    const freshLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const freshLink = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     const next = await freshLink.json<{ token: string }>();
     const reconnect = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: next.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/connector', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(reconnect.status).toBe(201);
 
-    const linkBeforeRevoke = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const linkBeforeRevoke = await api(`/api/v1/pairs/${web.code}/connector-link`, { method: 'POST', body: JSON.stringify({ extensionId, delivery: 'chrome-runtime' }), headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     const revocable = await linkBeforeRevoke.json<{ token: string }>();
-    const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', cookie: webCookie! } });
+    const revoked = await api(`/api/v1/pairs/${web.code}/revoke`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json', cookie: requiredValue(webCookie) } });
     expect(revoked.status).toBe(200);
     const rejectedAfterRevoke = await api('/api/v1/connector-links/claim', { method: 'POST', body: JSON.stringify({ token: revocable.token, extensionId, subscription: { endpoint: 'https://fcm.googleapis.com/fcm/send/revoked', keys: { p256dh: 'key', auth: 'auth' } } }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(rejectedAfterRevoke.status).toBe(410);

@@ -53,7 +53,7 @@ export async function handlePairInvitationAdmin(
     return response;
   }
   if (request.headers.get("origin") !== origin) return json({ error: "forbidden_origin" }, 403);
-  const mediaType = request.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase();
+  const mediaType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   const form = request.method === "POST" && mediaType === "application/x-www-form-urlencoded";
   if (!form && mediaType !== "application/json") return json({ error: "unsupported_media_type" }, 415);
   if (!request.body) return json({ error: "invalid_request" }, 400);
