@@ -1,12 +1,32 @@
 import { decodeImageData, decodeImageSource, toSafeHttpUrl } from './scan-decoder.js';
 
 // A generation cancels permission, image and frame work after stop/navigation.
-export function createScanner({ t, media = navigator.mediaDevices, decodeFrame = decodeImageData, decodeImage = decodeImageSource, onResults = () => {} } = {}) {
+export function createScanner({ t, media = navigator.mediaDevices, decodeFrame = decodeImageData, decodeImage = decodeImageSource } = {}) {
   const get = (id) => document.getElementById(id);
   const video = get('scan-video');
   let stream = null, generation = 0, timer = null, phase = '', busy = false;
   let results = [];
-  function status(key) { phase = key; get('scan-status').textContent = t(key); }
+  const subscriptions = new Set();
+  function subscribeResults(listener) {
+    const subscription = { listener };
+    subscriptions.add(subscription);
+    return () => { subscriptions.delete(subscription); };
+  }
+  function publishResults() {
+    renderResults();
+    const snapshot = Object.freeze([...results]);
+    for (const subscription of [...subscriptions]) {
+      if (!subscriptions.has(subscription)) continue;
+      try { subscription.listener(snapshot); } catch { /* Consumers cannot change scan status. */ }
+    }
+  }
+  function clearResults() {
+    if (!results.length) return;
+    results = [];
+    publishResults();
+  }
+  let statusVersion = 0;
+  function status(key) { statusVersion++; phase = key; get('scan-status').textContent = t(key); }
   function stop(announce = true) {
     generation++; clearTimeout(timer); timer = null;
     stream?.getTracks().forEach((track) => track.stop()); stream = null;
@@ -25,8 +45,15 @@ export function createScanner({ t, media = navigator.mediaDevices, decodeFrame =
       const copy = document.createElement('button'); copy.type = 'button'; copy.className = 'quiet-button'; copy.textContent = t('copy'); copy.dataset.i18n = 'copy';
       copy.addEventListener('click', async () => {
         if (copy.disabled) return; copy.disabled = true; copy.dataset.i18n = 'scanCopyPending'; copy.textContent = t('scanCopyPending'); status('scanCopyPending');
-        try { await navigator.clipboard.writeText(data); copy.dataset.i18n = 'copied'; copy.textContent = t('copied'); status('copied'); } catch { copy.dataset.i18n = 'copy'; copy.textContent = t('copy'); status('scanCopyFailed'); }
-        finally { copy.disabled = false; }
+        const current = generation, pending = statusVersion;
+        let copied = false;
+        try { await navigator.clipboard.writeText(data); copied = true; }
+        catch { /* Restore the button even if clipboard access was denied. */ }
+        const active = current === generation && pending === statusVersion;
+        copy.dataset.i18n = copied && active ? 'copied' : 'copy';
+        copy.textContent = t(copy.dataset.i18n);
+        copy.disabled = false;
+        if (active) status(copied ? 'copied' : 'scanCopyFailed');
       });
       actions.append(copy);
       const url = toSafeHttpUrl(data);
@@ -40,12 +67,13 @@ export function createScanner({ t, media = navigator.mediaDevices, decodeFrame =
   }
   function found(values) {
     results = [...new Set(values.map((value) => value.data).filter((data) => typeof data === 'string' && data.length && data.length <= 4096))];
-    renderResults(); onResults(); status(results.length ? 'scanFound' : 'scanEmpty');
+    status(results.length ? 'scanFound' : 'scanEmpty'); publishResults();
   }
   async function start() {
     if (busy) return;
     stop(false); const current = generation; busy = true;
     get('scan-start').disabled = true; get('scan-stop').hidden = false; get('scan-image').disabled = true;
+    clearResults();
     status('scanPending');
     try {
       if (!media?.getUserMedia || !window.isSecureContext) throw new Error('unavailable');
@@ -77,6 +105,7 @@ export function createScanner({ t, media = navigator.mediaDevices, decodeFrame =
   async function image() {
     const file = get('scan-image').files?.[0]; if (!file) return;
     stop(false); const current = generation;
+    clearResults();
     if (file.size > 20 * 1024 * 1024) { status('scanImageSize'); return; }
     busy = true; get('scan-image').disabled = true; get('scan-start').disabled = true; get('scan-stop').hidden = false;
     status('scanImagePending'); const source = URL.createObjectURL(file);
@@ -89,5 +118,5 @@ export function createScanner({ t, media = navigator.mediaDevices, decodeFrame =
   get('scan-image').addEventListener('change', image);
   document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); });
   window.addEventListener('pagehide', () => stop());
-  return { stop, refresh() { if (phase) status(phase); }, results: () => [...results] };
+  return { stop, subscribeResults, refresh() { if (phase) get('scan-status').textContent = t(phase); }, results: () => [...results] };
 }

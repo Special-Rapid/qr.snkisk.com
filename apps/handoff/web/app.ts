@@ -77,8 +77,9 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
 window.addEventListener("message", receiveExtensionBridge);
 window.postMessage({ source: "qr-scan-web", type: "page-ready" }, location.origin);
 
-const scanner = createScanner({ t, onResults: () => peers.refreshSend() });
+const scanner = createScanner({ t });
 const peers = createPeerClient({ t, results: () => scanner.results(), browserLabel });
+scanner.subscribeResults(() => peers.refreshSend());
 applyPreferences();
 if (state.credential) resumePairing(); else renderUnpaired();
 

@@ -60,4 +60,66 @@ describe('Web QR reader', () => {
     expect(ctx2.nodes.get('scan-results').children).toHaveLength(1);
     vi.unstubAllGlobals();
   });
+  it('publishes immutable snapshots without replay and clears stale selections before decoding', async () => {
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:synthetic', revokeObjectURL: vi.fn() });
+    try {
+      let finish;
+      const ctx = harness({}, () => new Promise(resolve => { finish = resolve; }));
+      const input = ctx.nodes.get('scan-image');
+      input.files = [{ size: 10 }];
+      const select = vi.fn();
+      ctx.scanner.subscribeResults(values => { values.push('unexpected'); });
+      const unsubscribe = ctx.scanner.subscribeResults(select);
+      const first = input.handlers.change();
+      finish([{ data: 'first' }, { data: 'first' }]);
+      await first;
+      expect(select.mock.calls).toEqual([[['first']]]);
+      expect(Object.isFrozen(select.mock.calls[0][0])).toBe(true);
+      expect(ctx.nodes.get('scan-status').textContent).toBe('scanFound');
+      const late = vi.fn();
+      ctx.scanner.subscribeResults(late);
+      expect(late).not.toHaveBeenCalled();
+      unsubscribe();
+      unsubscribe();
+      const second = input.handlers.change();
+      expect(late.mock.calls).toEqual([[[]]]);
+      expect(ctx.scanner.results()).toEqual([]);
+      expect(ctx.nodes.get('scan-results').children).toHaveLength(0);
+      ctx.scanner.stop();
+      finish([{ data: 'canceled' }]);
+      await second;
+      expect(late).toHaveBeenCalledTimes(1);
+      const third = input.handlers.change();
+      finish([{ data: 'last' }]);
+      await third;
+      await ctx.click('scan-start');
+      expect(ctx.nodes.get('scan-status').textContent).toBe('scanUnavailable');
+      expect(late.mock.calls).toEqual([[[]], [['last']], [[]]]);
+      expect(select).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+  it.each([[true, true], [true, false], [false, true], [false, false]])('settles clipboard feedback after refresh (stop: %s, success: %s)', async (stop, success) => {
+    let finish;
+    vi.stubGlobal('navigator', { clipboard: { writeText: () => new Promise((resolve, reject) => {
+      finish = () => success ? resolve() : reject(new Error('denied'));
+    }) } });
+    vi.stubGlobal('URL', { createObjectURL: () => 'blob:synthetic', revokeObjectURL: vi.fn() });
+    try {
+      const ctx = harness({}, async () => [{ data: 'text' }]);
+      const input = ctx.nodes.get('scan-image');
+      input.files = [{ size: 10 }];
+      await input.handlers.change();
+      const copy = ctx.nodes.get('scan-results').children[0].children[1].children[0];
+      const pending = copy.handlers.click();
+      expect(copy.disabled).toBe(true);
+      ctx.scanner.refresh();
+      expect(ctx.nodes.get('scan-status').textContent).toBe('scanCopyPending');
+      if (stop) ctx.scanner.stop();
+      finish();
+      await pending;
+      expect(ctx.nodes.get('scan-status').textContent).toBe(stop ? 'scanStopped' : success ? 'copied' : 'scanCopyFailed');
+      expect(copy.disabled).toBe(false);
+      expect(copy.textContent).toBe(!stop && success ? 'copied' : 'copy');
+    } finally { vi.unstubAllGlobals(); }
+  });
 });

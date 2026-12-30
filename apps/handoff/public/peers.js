@@ -14,11 +14,24 @@ export function createPeerClient({ t, results, addEvent, browserLabel }) {
   function controls() { for (const id of ['peer-add','peer-refresh','peer-claim','peer-confirm']) $(id).disabled = busy; }
   async function action(work) { if (busy) return; busy = true; controls(); status('peerPending'); try { await work(); } catch { status('peerFailed'); } finally { busy = false; controls(); } }
   async function ensure() { if (!device) device = (await request('device', { label: browserLabel() })).device; }
+  function resetSend() {
+    receipt = null;
+    sendStatusKey = '';
+    $('peer-send-status').textContent = '';
+  }
+  let links = new Map();
   function render() {
     const focused = document.activeElement?.dataset.peerId;
     const removeFocus = document.activeElement?.dataset.peerRemoveId;
     $('peer-devices').replaceChildren(); $('peer-target-options').replaceChildren();
-    const active = new Set(devices.map(peer => peer.id)); selection = new Set([...selection].filter(id => active.has(id)));
+    const currentLinks = new Map(devices.map(peer => [peer.id, peer.linkId]));
+    for (const id of selection) {
+      if (!currentLinks.has(id) || currentLinks.get(id) !== links.get(id)) {
+        selection.delete(id);
+        resetSend();
+      }
+    }
+    links = currentLinks;
     if (!devices.length) { const empty = document.createElement('li'); empty.textContent = t('peerEmpty'); $('peer-devices').append(empty); }
     for (const peer of devices) {
       const item = document.createElement('li'), name = document.createElement('span'); name.textContent = deviceName(peer);
@@ -26,11 +39,16 @@ export function createPeerClient({ t, results, addEvent, browserLabel }) {
       remove.addEventListener('click', () => { if (confirm(t('peerRemoveConfirm'))) void action(async () => {
         if (peer.transport === 'legacy') { const response = await fetch(`/api/v1/pairs/${peer.linkId}/revoke`,{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:'{}'}); if(!response.ok)throw Error('revoke'); }
         else await request('revoke',{targetId:peer.id});
-        generation++; seen.clear(); $('peer-event-list').replaceChildren(); receipt=null; await refreshDevices(); status('peerRemoved');
+        generation++; seen.clear(); $('peer-event-list').replaceChildren();
+        if (selection.delete(peer.id)) resetSend();
+        devices = devices.filter(item => item.id !== peer.id);
+        render();
+        await refreshDevices();
+        status('peerRemoved');
       }); });
       item.append(name,remove); $('peer-devices').append(item);
       const label = document.createElement('label'), input = document.createElement('input'); input.type='checkbox'; input.checked=selection.has(peer.id); input.disabled=sendBusy; input.dataset.peerId=peer.id;
-      input.addEventListener('change',()=>{if(input.checked)selection.add(peer.id);else selection.delete(peer.id);receipt=null;refreshSend();});
+      input.addEventListener('change',()=>{if(input.checked)selection.add(peer.id);else selection.delete(peer.id);resetSend();refreshSend();});
       label.append(input,document.createTextNode(deviceName(peer)));$('peer-target-options').append(label);
     }
     if(focused) $('peer-target-options').querySelector(`[data-peer-id="${CSS.escape(focused)}"]`)?.focus();
@@ -39,7 +57,22 @@ export function createPeerClient({ t, results, addEvent, browserLabel }) {
     refreshSend();
   }
   async function refreshDevices() { await ensure(); const data=await request('devices'); device=data.device;devices=data.devices;render(); }
-  function refreshSend() { const values=results(),signature=JSON.stringify(values);if(signature!==resultSignature){resultSignature=signature;$('peer-result').replaceChildren();values.forEach((value,index)=>{const option=document.createElement('option');option.value=String(index);option.textContent=value.slice(0,100);$('peer-result').append(option);});receipt=null;} $('peer-result').disabled=sendBusy; $('peer-send').disabled=sendBusy || !results().length || !selection.size; }
+  function refreshSend() {
+    const values = results(), signature = JSON.stringify(values);
+    if (signature !== resultSignature) {
+      resultSignature = signature;
+      $('peer-result').replaceChildren();
+      values.forEach((value, index) => {
+        const option = document.createElement('option');
+        option.value = String(index);
+        option.textContent = value.slice(0, 100);
+        $('peer-result').append(option);
+      });
+      resetSend();
+    }
+    $('peer-result').disabled = sendBusy;
+    $('peer-send').disabled = sendBusy || !values.length || !selection.size;
+  }
   function renderInvitation() {
     $('peer-confirmation').hidden=!invitation;
     if(!invitation)return;
@@ -79,20 +112,32 @@ export function createPeerClient({ t, results, addEvent, browserLabel }) {
         await request('ack',{eventId:event.id});
       }
       if(!inboxStatusKey)$('peer-inbox-status').textContent=$('peer-event-list').children.length?'':t('peerInboxEmpty');
-    }catch(error){inboxStatusKey='peerOffline';$('peer-inbox-status').textContent=t(inboxStatusKey);if(error.status===401){generation++;device=null;devices=[];selection.clear();seen.clear();$('peer-event-list').replaceChildren();render();}}
+    }catch(error){inboxStatusKey='peerOffline';$('peer-inbox-status').textContent=t(inboxStatusKey);if(error.status===401){generation++;device=null;devices=[];selection.clear();resetSend();seen.clear();$('peer-event-list').replaceChildren();render();}}
     finally{pollBusy=false;}
   }
   $('peer-add').addEventListener('click',()=>void action(async()=>{await ensure();invitation=await request('invitations',{});renderInvitation();status('peerWaiting');}));
   $('peer-refresh').addEventListener('click',()=>void action(async()=>{await refreshDevices();status(devices.length?'peerRefreshed':'peerEmpty');}));
   $('peer-claim-form').addEventListener('submit',(event)=>{event.preventDefault();void action(async()=>{await ensure();const code=$('peer-code-input').value.toUpperCase().replace(/[^A-Z0-9]/g,'');invitation=await request(`invitations/${code}/claim`,{});renderInvitation();status('peerWaiting');});});
   $('peer-confirm').addEventListener('click',()=>void action(async()=>{if(!invitation)return;invitation=await request(`invitations/${invitation.code}/confirm`,{});renderInvitation();if(invitation.status==='paired')await refreshDevices();status(invitation.status==='paired'?'peerPaired':'peerWaiting');}));
-  $('peer-result').addEventListener('change',()=>{receipt=null;});
+  $('peer-result').addEventListener('change',()=>{resetSend();});
   $('peer-send').addEventListener('click',async()=>{
     if(sendBusy)return;const data=results()[Number($('peer-result').value) || 0];if(!data || !selection.size){sendStatusKey='peerNeedTarget';$('peer-send-status').textContent=t(sendStatusKey);return;}
     const targets=[...selection].sort();if(!receipt || receipt.data!==data || receipt.targets.join()!==targets.join()) receipt={data,targets,requestId:crypto.randomUUID()};
-    sendBusy=true;sendStatusKey='peerPending';$('peer-send-status').textContent=t(sendStatusKey);refreshSend();render();
-    try{await request('handoffs',{data,requestId:receipt.requestId,targetIds:targets});sendStatusKey='peerSent';}catch{sendStatusKey='peerPartial';}
-    finally{sendBusy=false;$('peer-send-status').textContent=t(sendStatusKey);render();}
+    const attempt = receipt;
+    sendBusy = true;
+    sendStatusKey = 'peerPending';
+    $('peer-send-status').textContent = t(sendStatusKey);
+    render();
+    try {
+      await request('handoffs', { data, requestId: attempt.requestId, targetIds: targets });
+      if (receipt === attempt) sendStatusKey = 'peerSent';
+    } catch {
+      if (receipt === attempt) sendStatusKey = 'peerPartial';
+    } finally {
+      sendBusy = false;
+      if (receipt === attempt) $('peer-send-status').textContent = t(sendStatusKey);
+      render();
+    }
   });
   function notificationStatus(key){notificationStatusKey=key;$('peer-notification-status').textContent=t(key);}
   $('peer-notifications').addEventListener('click',async()=>{
