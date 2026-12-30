@@ -129,8 +129,12 @@ export function createPeerClient({ t, results, addEvent, browserLabel }) {
     $('peer-send-status').textContent = t(sendStatusKey);
     render();
     try {
-      await request('handoffs', { data, requestId: attempt.requestId, targetIds: targets });
-      if (receipt === attempt) sendStatusKey = 'peerSent';
+      const response = await request('handoffs', { data, requestId: attempt.requestId, targetIds: targets });
+      const remaining = new Set(targets);
+      const complete = Array.isArray(response?.deliveries)
+        && response.deliveries.every(item => item?.status === 'accepted' && remaining.delete(item.targetId))
+        && remaining.size === 0;
+      if (receipt === attempt) sendStatusKey = complete ? 'peerSent' : 'peerPartial';
     } catch {
       if (receipt === attempt) sendStatusKey = 'peerPartial';
     } finally {

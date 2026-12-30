@@ -31,7 +31,7 @@ it.each([true, false])('scopes late send feedback to the current scan and link (
     vi.stubGlobal('fetch', async (url, options) => {
       if (url.endsWith('/handoffs')) {
         sends.push(JSON.parse(options.body));
-        return new Promise(resolve => { finish = () => resolve(response({}, ok)); });
+        return new Promise(resolve => { finish = (deliveries = [{ targetId: target.id, status: 'accepted' }]) => resolve(response({ deliveries }, ok)); });
       }
       if (url.endsWith('/revoke')) devices.pop();
       return response({ device, devices: [...devices], events: [] });
@@ -54,6 +54,10 @@ it.each([true, false])('scopes late send feedback to the current scan and link (
     await pending;
     expect(status()).toBe('');
     expect(sends).toHaveLength(1);
+    const incomplete = send();
+    finish([]);
+    await incomplete;
+    expect(status()).toBe('peerPartial');
     const second = send();
     finish();
     await second;
@@ -63,6 +67,7 @@ it.each([true, false])('scopes late send feedback to the current scan and link (
     await vi.waitFor(() => expect(get('peer-status').textContent).toBe('peerRemoved'));
     const retry = send();
     expect(sends[2].requestId).toBe(sends[1].requestId);
+    expect(sends[3].requestId).toBe(sends[1].requestId);
     target.linkId = 'replacement';
     poll();
     await vi.waitFor(() => expect(get('peer-target-options').children[0].children[0].checked).toBe(false));

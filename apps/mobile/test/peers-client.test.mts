@@ -67,3 +67,31 @@ test('uncertain mobile delivery retains one expiring encrypted operation and reu
     globalThis.fetch = previousFetch;
   }
 });
+
+test('only a complete set of accepted targets settles a mobile send', async () => {
+  const previousFetch = globalThis.fetch;
+  globalThis.qrStore = new Map();
+  const a = { targetId: 'a', status: 'accepted' };
+  const b = { targetId: 'b', status: 'accepted' };
+  const requests = new Set<string>();
+  let deliveries: unknown;
+  globalThis.fetch = async (url, init) => {
+    if (String(url).endsWith('/devices')) return Response.json({ devices: [{id:'a'}, {id:'b'}] });
+    assert.ok(typeof init?.body === 'string');
+    const body: unknown = JSON.parse(init.body);
+    assert.ok(body && typeof body === 'object' && 'requestId' in body && typeof body.requestId === 'string');
+    requests.add(body.requestId);
+    return Response.json({ deliveries });
+  };
+  try {
+    for (deliveries of [[], [a], [a, a], [a, { ...b, targetId: 'c' }], [a, b, a], [a, null], [a, { ...b, status: 'failed' }], null]) {
+      await assert.rejects(peers.sendPeerScan('sample', ['a', 'b']), /delivery_failed/);
+      assert.ok(globalThis.qrStore.has('qr-peer-pending-send'));
+    }
+    deliveries = [b, a];
+    const receipt = await peers.sendPeerScan('sample', ['b', 'a']);
+    assert.equal(receipt.handoffs.length, 2);
+    assert.equal(requests.size, 1);
+    assert.equal(globalThis.qrStore.has('qr-peer-pending-send'), false);
+  } finally { globalThis.fetch = previousFetch; }
+});
