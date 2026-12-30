@@ -141,7 +141,23 @@ export async function peerRoom(ctx: DurableObjectState, env: PeerEnv, request: R
       if (mine) invitation.ownerConfirmed = true; else invitation.claimantConfirmed = true;
       if (invitation.ownerConfirmed && invitation.claimantConfirmed) {
         const [first,second] = [invitation.owner.id, invitation.claimant.id].sort();
-        await env.DB.prepare('INSERT OR IGNORE INTO peer_links (id,first_id,second_id,created_at) VALUES (?,?,?,?)').bind(invitation.code,first,second,Date.now()).run();
+        // An earlier try may have committed in D1 before the invitation was saved.
+        // Only this invitation's active link between two live endpoints is success.
+        const live = `(SELECT COUNT(*) FROM receivers
+          WHERE id IN (?2, ?3) AND kind IN ('web', 'mobile') AND revoked_at IS NULL) = 2`;
+        const [, confirmed] = await env.DB.batch([
+          env.DB.prepare(`INSERT INTO peer_links (id, first_id, second_id, created_at)
+            SELECT ?1, ?2, ?3, ?4 WHERE ${live} ON CONFLICT DO NOTHING`)
+            .bind(invitation.code, first, second, Date.now()),
+          env.DB.prepare(`SELECT id FROM peer_links
+            WHERE id = ?1 AND first_id = ?2 AND second_id = ?3 AND revoked_at IS NULL AND ${live}`)
+            .bind(invitation.code, first, second),
+        ]);
+        if (confirmed?.results.length !== 1) {
+          invitation.status = 'expired';
+          await ctx.storage.put('invitation', invitation);
+          return json({ error: 'expired' }, 409);
+        }
         invitation.status = 'paired';
       }
     }

@@ -95,3 +95,63 @@ describe('direct peer links',()=>{
     const denied=await SELF.fetch('https://qr.test/api/v2/invitations',{method:'POST',headers:{origin:'https://evil.test',cookie:a.cookie!},body:'{}'});expect(denied.status).toBe(403);
   });
 });
+
+describe('peer confirmation and mixed-generation revocation', () => {
+  async function pending(owner: Client, claimant: Client) {
+    const invitation = await (await call(owner, 'invitations', {})).json<{code: string}>();
+    const path = `invitations/${invitation.code}`;
+    expect((await call(claimant, path + '/claim', {})).status).toBe(200);
+    expect((await call(owner, path + '/confirm', {})).status).toBe(200);
+    return {path, code: invitation.code};
+  }
+
+  it('does not report two successful invitations for a single active relationship', async () => {
+    const a = await create('A'), b = await create('B');
+    const first = await pending(a,b), second = await pending(b,a);
+    const results = await Promise.all([call(b, first.path+'/confirm',{}),call(a,second.path+'/confirm',{})]);
+    expect(results.map(r=>r.status).sort()).toEqual([200,409]);
+    const active = await env.DB.prepare('SELECT id FROM peer_links WHERE revoked_at IS NULL').first<{id:string}>();
+    expect(active?.id).toBe(results[0]?.ok ? first.code : second.code);
+    const loser = results[0]?.ok ? second : first;
+    expect((await (await call(a,loser.path)).json<{status:string}>()).status).toBe('expired');
+  });
+
+  it('recovers a committed link without recreating it or reviving a revoked one', async () => {
+    const a = await create('A'), b = await create('B');
+    const [first,second] = [a.id,b.id].sort();
+    for (const retired of [true,false]) {
+      const invite = await pending(a,b);
+      await env.DB.prepare('INSERT INTO peer_links(id,first_id,second_id,created_at,revoked_at) VALUES(?,?,?,?,?)')
+        .bind(invite.code,first,second,1,retired ? 2 : null).run();
+      const response = await call(b,invite.path+'/confirm',{});
+      expect(response.status).toBe(retired ? 409 : 200);
+      if (!retired) expect((await response.json<{status:string}>()).status).toBe('paired');
+    }
+  });
+
+  it('does not confirm a link if the owner has been retired', async () => {
+    const a = await create('A'), b = await create('B');
+    const invite = await pending(a,b);
+    await env.DB.prepare('UPDATE receivers SET revoked_at=10 WHERE id=?').bind(a.id).run();
+    expect((await call(b,invite.path+'/confirm',{})).status).toBe(409);
+    expect(await env.DB.prepare('SELECT id FROM peer_links').first()).toBeNull();
+  });
+
+  it('revokes the legacy pair but keeps a separate peer reachable from the adopted web device', async () => {
+    const created = await call(null,'/api/v1/pairs',{label:'Legacy'});
+    const pair = await created.json<{code:string;receiverId:string}>();
+    const legacy: Client = {id:pair.receiverId,label:'Legacy',cookie:created.headers.get('set-cookie')?.split(';')[0]};
+    const path = `/api/v1/pairs/${pair.code}`;
+    const app = await (await call(null,path+'/claim',{label:'App'})).json<{token:string}>();
+    await call(legacy,path+'/confirm',{});
+    await call(null,path+'/confirm',{role:'mobile',token:app.token});
+    const adopted = await call(legacy,path+'/device',{});
+    const web = {...legacy,cookie:adopted.headers.get('set-cookie')?.split(';')[0]};
+    const third = await create('Third');
+    await link(web,third);
+    expect((await call(legacy,path+'/revoke',{})).ok).toBe(true);
+    expect((await call(legacy,path+'/device',{})).ok).toBe(false);
+    expect((await send(web,[third])).ok).toBe(true);
+    expect(await events(third)).toHaveLength(1);
+  });
+});
