@@ -36,7 +36,7 @@
       "glob": "14.0.7"
     },
     "@oclif/core": {
-      "minimatch": "11.0.10"
+      "minimatch": "11.0.25"
     },
     "bunyan@1.8.15": {
       "mv": "$mv"
