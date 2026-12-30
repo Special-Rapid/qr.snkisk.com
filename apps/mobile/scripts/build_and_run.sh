@@ -14,7 +14,7 @@ case "$MODE" in
   --dev-client|dev-client) exec npx expo start --dev-client ;;
   --tunnel|tunnel) exec npx expo start --tunnel ;;
   --export-web|export-web) exec npx expo export --platform web ;;
-  --doctor|doctor) exec npx expo-doctor ;;
+  --doctor|doctor) exec npm run doctor ;;
   --help|help)
     echo "usage: ./script/build_and_run.sh [start|--ios|--android|--web|--dev-client|--tunnel|--export-web|--doctor]"
     ;;

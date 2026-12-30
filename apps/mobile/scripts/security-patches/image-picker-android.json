@@ -1,0 +1,24 @@
+{
+  "package": "expo-image-picker",
+  "version": "57.0.19",
+  "description": "Bound the Android picker\u2019s raw copy before creating an OCR input cache entry.",
+  "files": [
+    {
+      "file": "android/src/main/java/expo/modules/imagepicker/exporters/RawImageExporter.kt",
+      "before": "3388dd776af238e0156f89afce8efea23fa99cbb7f599b422655ab0da658403f",
+      "after": "915ea302305b57f1e934de1706b7b6124c15e6ab6458b1e79b8c25fa220fdead",
+      "replacements": [
+        {
+          "from": "import expo.modules.imagepicker.copyFile\n",
+          "to": "import java.io.IOException\n",
+          "count": 1
+        },
+        {
+          "from": "    copyFile(source, output, contentResolver)\n",
+          "to": "    // Keep the picker-to-cache copy within the scanner's compressed input limit.\n    try {\n      val input = contentResolver.openInputStream(source) ?: throw IOException(\"Image is unavailable\")\n      input.use { stream ->\n        output.outputStream().buffered().use { target ->\n          val buffer = ByteArray(16 * 1024)\n          var size = 0L\n          while (true) {\n            val count = stream.read(buffer)\n            if (count == -1) break\n            size += count\n            if (size > 24L * 1024 * 1024) throw IOException(\"Image exceeds the local import limit\")\n            target.write(buffer, 0, count)\n          }\n          if (size == 0L) throw IOException(\"Image is empty\")\n        }\n      }\n    } catch (error: Exception) {\n      output.delete()\n      throw error\n    }\n",
+          "count": 1
+        }
+      ]
+    }
+  ]
+}

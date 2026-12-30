@@ -41,7 +41,7 @@ test("validated online input warms external cache then supports an offline clean
 
 for (const mode of ["miss", "wrong-size", "wrong-hash"]) test(`offline ${mode} cache safely stops without replacing bundle input`, async (t) => {
   const env = await environment(t); await put(env.root, destination, "previous bundle input");
-  if (mode !== "miss") { const bad = Buffer.from(png); bad[bad.length - 1] ^= 1; await put(env.cacheDir, sha256, mode === "wrong-size" ? bad.subarray(0, 9) : bad); }
+  if (mode !== "miss") { const bad = Buffer.from(png); bad.writeUInt8(bad.readUInt8(bad.length - 1) ^ 1, bad.length - 1); await put(env.cacheDir, sha256, mode === "wrong-size" ? bad.subarray(0, 9) : bad); }
   await assert.rejects(prepareNativeAssets({ ...env, lock: lock(asset()), offline: true, fetchImpl: forbiddenFetch }), /cache|mismatch/u);
   assert.equal(await readFile(path.join(env.root, destination), "utf8"), "previous bundle input");
 });
@@ -53,7 +53,7 @@ for (const mode of ["HTTP403", "MIME", "hash", "overrun", "length"]) test(`inval
     if (mode === "MIME") return response(png, "text/html");
     if (mode === "overrun") return response(Buffer.concat([png, png]));
     if (mode === "length") return new Response(png, { headers: { "content-type": "image/png", "content-length": "1" } });
-    const bad = Buffer.from(png); bad[bad.length - 1] ^= 1; return response(bad);
+    const bad = Buffer.from(png); bad.writeUInt8(bad.readUInt8(bad.length - 1) ^ 1, bad.length - 1); return response(bad);
   };
   await assert.rejects(prepareNativeAssets({ ...env, lock: lock(asset()), fetchImpl }));
   await assert.rejects(access(path.join(env.cacheDir, sha256)), { code: "ENOENT" });

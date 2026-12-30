@@ -7,7 +7,7 @@ struct QRScanControl: ControlWidget {
 
   var body: some ControlWidgetConfiguration {
     StaticControlConfiguration(kind: Self.kind) {
-      ControlWidgetButton(action: OpenQRScanIntent()) {
+      ControlWidgetButton(action: OpenQRScanControlIntent()) {
         Label("open_scanner", systemImage: "qrcode.viewfinder")
       }
     }

@@ -9,6 +9,7 @@ export interface BackgroundChrome {
     onStartup: ListenerEvent<[]>;
     onInstalled: ListenerEvent<[]>;
     onMessage: ListenerEvent<[unknown, unknown, (response: unknown) => void], boolean>;
+    onMessageExternal: ListenerEvent<[unknown, { origin?: string; frameId?: number; id?: string }, (response: unknown) => void], boolean>;
   };
   alarms: {
     onAlarm: ListenerEvent<[{ name: string }]>;
@@ -31,15 +32,15 @@ export interface BackgroundPushEvent {
   waitUntil(promise: Promise<unknown>): void;
 }
 export interface MessageProjection { type?: unknown; token?: unknown; extensionId?: unknown }
-export interface PayloadProjection { type?: unknown; eventId?: unknown }
+export interface PayloadProjection { type?: unknown; eventId?: unknown; code?: unknown; expiresAt?: unknown }
 export interface ConnectorProjection { id: unknown; code: unknown; token: unknown }
 export interface ResponseProjection { publicKey?: unknown; connector?: unknown; events?: unknown; error?: unknown }
 export interface EventProjection { id?: unknown; data?: unknown }
 export interface PendingAckInput { connectorId?: unknown; code?: unknown; eventId?: unknown; expiresAt?: unknown }
 export interface PendingAckWrite { connectorId: unknown; code: unknown; eventId: string; expiresAt: number }
 export interface ValidatedPendingAck extends PendingAckWrite { connectorId: string; code: string }
-export type AckMutation = (records: PendingAckWrite[]) => PendingAckWrite[] | null | Promise<PendingAckWrite[] | null>;
-export interface ApiOptions { method?: string; headers?: Record<string, string>; body?: unknown }
+export type AckMutation = (records: PendingAckWrite[]) => PendingAckWrite[] | null | undefined;
+export interface ApiOptions { method?: string; headers?: Record<string, string>; body?: unknown; signal?: AbortSignal }
 // 既存JavaScriptのcoerce-or-throw呼出しを表す。入力の検証済み宣言ではない。
 export type LegacyUriEncoder = (value: unknown) => string;
 export type LegacyJsonParser = (value: unknown) => unknown;

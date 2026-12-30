@@ -1,0 +1,6 @@
+{
+  "project": "apps/handoff/tsconfig.worker.json",
+  "type": "Parameters<typeof self.registration.showNotification>[1]['data']['eventId']",
+  "accept": "\"event-1\"",
+  "reject": "false"
+}

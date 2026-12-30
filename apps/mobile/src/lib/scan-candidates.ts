@@ -86,10 +86,14 @@ function barcodeBounds(bounds: RawBarcodeCandidate['bounds']): CandidateBounds |
   return finiteBounds({ x: origin?.x, y: origin?.y, width: size?.width, height: size?.height });
 }
 
-function finiteBounds(value: Partial<CandidateBounds>): CandidateBounds | null {
+function finiteCoordinate(item: number | undefined): item is number {
+  return typeof item === 'number' && Number.isFinite(item) && item >= 0;
+}
+
+function finiteBounds(value: { [K in keyof CandidateBounds]: CandidateBounds[K] | undefined }): CandidateBounds | null {
   const { x, y, width, height } = value;
-  return [x, y, width, height].every((item) => typeof item === 'number' && Number.isFinite(item) && item >= 0)
-    ? { x: x!, y: y!, width: width!, height: height! }
+  return finiteCoordinate(x) && finiteCoordinate(y) && finiteCoordinate(width) && finiteCoordinate(height)
+    ? { x, y, width, height }
     : null;
 }
 
