@@ -17,6 +17,7 @@
 		A00000000000000000000014 /* QRScanControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000015 /* QRScanControls.swift */; };
 		A00000000000000000000040 /* QRScanControls.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = A00000000000000000000020 /* QRScanControls.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A10000000000000000000001 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000011 /* ShareViewController.swift */; };
+		A10000000000000000000004 /* ShareImageReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* ShareImageReader.swift */; };
 		A10000000000000000000002 /* QRScanShare.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* QRScanShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A00000000000000000000051 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000050 /* Localizable.strings */; };
 		A00000000000000000000057 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000056 /* Localizable.strings */; };
@@ -71,6 +72,7 @@
 		A10000000000000000000011 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		A10000000000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000000000000000000013 /* QRScanShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QRScanShare.entitlements; sourceTree = "<group>"; };
+		A10000000000000000000014 /* ShareImageReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareImageReader.swift; sourceTree = "<group>"; };
 		A10000000000000000000020 /* QRScanShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = QRScanShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000052 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		A00000000000000000000053 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/Localizable.strings; sourceTree = "<group>"; };
@@ -198,6 +200,7 @@
 				A10000000000000000000011 /* ShareViewController.swift */,
 				A10000000000000000000012 /* Info.plist */,
 				A10000000000000000000013 /* QRScanShare.entitlements */,
+				A10000000000000000000014 /* ShareImageReader.swift */,
 			);
 			path = QRScanShare;
 			sourceTree = "<group>";
@@ -594,6 +597,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000001 /* ShareViewController.swift in Sources */,
+				A10000000000000000000004 /* ShareImageReader.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

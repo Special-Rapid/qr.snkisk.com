@@ -4,7 +4,8 @@ import { createRequire } from 'node:module';
 import { dirname, resolve, sep } from 'node:path';
 
 type Replacement = { from: string; to: string; count: number };
-type PatchFile = { file: string; before: string; after: string; replacements: Replacement[] };
+type PatchInput = { before: string; replacements: Replacement[] };
+type PatchFile = PatchInput & { file: string; after: string; previousPatch?: PatchInput };
 type Manifest = { package: string; version: string; requires?: Record<string, string>; files: PatchFile[] };
 
 const require = createRequire(import.meta.url);
@@ -32,9 +33,10 @@ for (const name of manifests) {
     const source = readFileSync(path, 'utf8');
     const hash = digest(source);
     if (hash === file.after) continue;
-    if (hash !== file.before) throw new Error(`${manifest.package}/${file.file}: 未確認のsourceへpatchを適用しません。`);
+    const input = hash === file.before ? file : file.previousPatch;
+    if (!input || hash !== input.before) throw new Error(`${manifest.package}/${file.file}: 未確認のsourceへpatchを適用しません。`);
     let updated = source;
-    for (const replacement of file.replacements) {
+    for (const replacement of input.replacements) {
       if (updated.split(replacement.from).length - 1 !== replacement.count) throw new Error('patch適用位置が一致しません。');
       updated = updated.replaceAll(replacement.from, replacement.to);
     }

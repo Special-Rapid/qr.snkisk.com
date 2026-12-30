@@ -78,3 +78,49 @@ it.each([true, false])('scopes late send feedback to the current scan and link (
     expect(get('peer-target-options').children[0].children[0].checked).toBe(false);
   } finally { vi.unstubAllGlobals(); }
 });
+
+it('prefers one direct route, retains retries on temporary failures and clears selection on fallback', async()=>{
+  const nodes=new Map();
+  const get=id=>{if(!nodes.has(id))nodes.set(id,element());return nodes.get(id);};
+  const pair={code:'ABCD2345',receiverId:'browser',epoch:1};
+  const phone={id:'phone',kind:'mobile',label:'Phone',linkId:pair.code,transport:'legacy'};
+  const direct={...phone,transport:'peer',linkId:'EFGH2345'};
+  const sends=[];
+  let offline=false, extra=true, poll;
+  const response=(data,status=200)=>({status,ok:status===200,json:async()=>data});
+  try{
+    vi.stubGlobal('document',{hidden:true,getElementById:get,createElement:element,createTextNode:String});
+    vi.stubGlobal('window',{addEventListener(){}});
+    vi.stubGlobal('setInterval',fn=>{poll=fn;return 1;});
+    vi.stubGlobal('fetch',async(url,init)=>{
+      if(url.endsWith('/peer-target'))return response({target:phone,webId:'browser'},offline?503:200);
+      if(url.endsWith('handoffs')){
+        sends.push({url,body:JSON.parse(init.body)});
+        return response({deliveries:[{targetId:phone.id,status:'accepted'}]});
+      }
+      return response({device:{id:'other-browser'},devices:extra?[direct]:[],events:[]});
+    });
+    createPeerClient({t:key=>key,results:()=>['fixture'],activePair:()=>pair,browserLabel:()=>'Browser'});
+    document.hidden=false;
+    const options=()=>get('peer-target-options').children;
+    const input=()=>options()[0].children[0];
+    poll();
+    await vi.waitFor(()=>expect(options()).toHaveLength(1));
+    input().checked=true;input().handlers.change();
+    await get('peer-send').handlers.click();
+    expect(sends[0].url).toBe('/api/v2/handoffs');
+    expect(sends[0].body.linkIds).toEqual([direct.linkId]);
+    offline=true;poll();
+    await vi.waitFor(()=>expect(get('peer-inbox-status').textContent).toBe('peerOffline'));
+    expect(input().checked).toBe(true);
+    await get('peer-send').handlers.click();
+    expect(sends[1].body.requestId).toEqual(sends[0].body.requestId);
+    extra=false;offline=false;poll();
+    await vi.waitFor(()=>expect(input().checked).toBe(false));
+    expect(get('peer-send').disabled).toBe(true);
+    input().checked=true;input().handlers.change();
+    await get('peer-send').handlers.click();
+    expect(sends[2].url).toBe('/api/v1/pairs/ABCD2345/peer-handoffs');
+    expect(sends[2].body.requestId).not.toEqual(sends[0].body.requestId);
+  }finally{vi.unstubAllGlobals();}
+});

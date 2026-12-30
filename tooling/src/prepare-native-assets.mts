@@ -73,7 +73,7 @@ async function atomicWrite(destination: string, bytes: Buffer) {
 async function download(asset: NativeAssetFields, fetchImpl: typeof fetch) {
   const response = await fetchImpl(asset.url as string, { redirect: "error", credentials: "omit", signal: AbortSignal.timeout(30_000) });
   if (!response.ok) throw new Error(`Native asset HTTP ${response.status}: ${asset.sha256}`);
-  if (response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== asset.mime) throw new Error(`Native asset response MIME mismatch: ${asset.sha256}`);
+  if (response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== asset.mime) throw new Error(`Native asset response MIME mismatch: ${asset.sha256}`);
   const length = response.headers.get("content-length");
   if (length !== null && (!response.headers.get("content-encoding") || (response.headers.get("content-encoding") as string).toLowerCase() === "identity") && Number(length) !== asset.bytes) throw new Error(`Native asset response length mismatch: ${asset.sha256}`);
   if (!response.body) throw new Error("Native asset response body missing.");
@@ -87,7 +87,7 @@ async function download(asset: NativeAssetFields, fetchImpl: typeof fetch) {
   return verify(Buffer.concat(chunks), asset);
 }
 
-export async function prepareNativeAssets({ root = repositoryRoot, lock, cacheDir = process.env.QR_ASSET_CACHE_DIR || path.join(os.homedir(), ".cache", "qr-scan", "sha256"), offline = process.env.QR_ASSETS_OFFLINE === "1", fetchImpl = fetch }: PreparationOptions = {}) {
+export async function prepareNativeAssets({ root = repositoryRoot, lock, cacheDir = process.env["QR_ASSET_CACHE_DIR"] || path.join(os.homedir(), ".cache", "qr-scan", "sha256"), offline = process.env["QR_ASSETS_OFFLINE"] === "1", fetchImpl = fetch }: PreparationOptions = {}) {
   const assets = validateLock(lock ?? JSON.parse(await readFile(path.join(root, "tooling/native-assets.lock.json"), "utf8")));
   root = await realpath(root);
   cacheDir = await canonicalPath(cacheDir);

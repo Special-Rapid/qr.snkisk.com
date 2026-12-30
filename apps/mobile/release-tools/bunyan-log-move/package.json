@@ -1,0 +1,7 @@
+{
+  "name": "mv",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.cjs",
+  "description": "Node file rename for Bunyan log rotation"
+}

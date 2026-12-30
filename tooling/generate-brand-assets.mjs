@@ -31,7 +31,12 @@ const targets = [
     { file: "apps/mobile/android/app/src/main/res/drawable/ic_qr_scan_tile.xml", kind: "android-vector", layers: "foreground" },
 ];
 function attributes(sourceText) {
-    return Object.fromEntries([...sourceText.matchAll(/([\w-]+)="([^"]*)"/gu)].map(([, key, value]) => [key, value]));
+    const entries = [];
+    for (const [, key, value] of sourceText.matchAll(/([\w-]+)="([^"]*)"/gu)) {
+        if (key !== undefined && value !== undefined)
+            entries.push([key, value]);
+    }
+    return Object.fromEntries(entries);
 }
 export function parseIcon(svg) {
     const viewBox = svg.match(/viewBox="0 0 (\d+) (\d+)"/u);
@@ -39,13 +44,19 @@ export function parseIcon(svg) {
         throw new Error("Brand SVG must use a square 0 0 viewBox.");
     const layers = { background: [], foreground: [], cutout: [] };
     for (const match of svg.matchAll(/<rect\s+([^>]+?)\/?>(?:<\/rect>)?/gu)) {
-        const attribute = attributes(match[1]);
-        if (!(attribute["data-layer"] in layers))
+        if (match[1] === undefined)
             continue;
-        const rectangle = ["x", "y", "width", "height"].map((key) => Number(attribute[key]));
-        if (rectangle.some((value) => !Number.isFinite(value) || value < 0))
+        const attribute = attributes(match[1]);
+        const layer = attribute["data-layer"];
+        if (layer !== "background" && layer !== "foreground" && layer !== "cutout")
+            continue;
+        const x = Number(attribute["x"]);
+        const y = Number(attribute["y"]);
+        const width = Number(attribute["width"]);
+        const height = Number(attribute["height"]);
+        if ([x, y, width, height].some((value) => !Number.isFinite(value) || value < 0))
             throw new Error("Brand SVG contains an invalid rectangle.");
-        layers[attribute["data-layer"]].push({ x: rectangle[0], y: rectangle[1], width: rectangle[2], height: rectangle[3], fill: attribute.fill });
+        layers[layer].push({ x, y, width, height, fill: attribute["fill"] });
     }
     if (layers.background.length !== 1 || layers.foreground.length === 0)
         throw new Error("Brand SVG must have one background and foreground rectangles.");
@@ -53,9 +64,11 @@ export function parseIcon(svg) {
 }
 function color(fill) {
     const parsed = /^#([\da-f]{6})$/iu.exec(fill ?? "");
-    if (!parsed)
+    const hex = parsed?.[1];
+    if (!hex)
         throw new Error(`Unsupported brand color: ${fill}`);
-    return [0, 2, 4].map((offset) => Number.parseInt(parsed[1].slice(offset, offset + 2), 16));
+    const channel = (offset) => Number.parseInt(hex.slice(offset, offset + 2), 16);
+    return [channel(0), channel(2), channel(4)];
 }
 function paint(png, rectangle, scale, rgba) {
     const startX = Math.round(rectangle.x * scale);

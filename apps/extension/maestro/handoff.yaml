@@ -1,0 +1,62 @@
+appId: invalid.example.qr228.client
+name: "Synthetic QR from a photo to a desktop receipt"
+---
+- launchApp:
+    permissions:
+      all: deny
+      camera: allow
+- waitForAnimationToEnd
+- assertVisible: "PC連携"
+- takeScreenshot: scanner
+- tapOn: "PC連携"
+- assertVisible: "8文字の連携コード"
+- takeScreenshot: unpaired
+- tapOn: "8文字の連携コード"
+- inputText: "ZZ9ZZZ9Z"
+- hideKeyboard
+- tapOn: "コードを確認"
+- assertVisible: ".*連携コードの有効期限が切れました.*"
+- takeScreenshot: expired
+- tapOn: "8文字の連携コード"
+- eraseText: 9
+- inputText: "AB2CDE3F"
+- hideKeyboard
+- tapOn: "コードを確認"
+- assertVisible: "BLUE RIVER"
+- takeScreenshot: phrase
+- tapOn: "このスマホで確認する"
+- assertVisible: "Fixture PC"
+- assertVisible: "PCとの連携が完了しました.*"
+- takeScreenshot: paired
+- tapOn: "スキャン画面へ戻る"
+- assertVisible: "PC連携"
+- tapOn: "画像読取"
+- assertVisible: "画像を選ぶ"
+- takeScreenshot: image-menu
+- tapOn: "画像を選ぶ"
+- waitForAnimationToEnd
+- assertVisible:
+    id: "PXGGridLayout-Info"
+- tapOn:
+    id: "PXGGridLayout-Info"
+    index: 0
+- extendedWaitUntil:
+    visible: "QR 228 synthetic note"
+    timeout: 20000
+- assertVisible: "読み取り候補"
+- assertVisible: "PCに届ける"
+- takeScreenshot: decoded
+- tapOn: "PCに届ける"
+- extendedWaitUntil:
+    visible: "1台のPCが受領を確認しました。"
+    timeout: 15000
+- takeScreenshot: acknowledged
+- tapOn: "続けて"
+- tapOn: "PC連携"
+- assertVisible: "Fixture PC"
+- tapOn: "Fixture PCとの連携を解除"
+- assertVisible: "PCとの連携を解除しますか？"
+- tapOn: "解除する"
+- assertVisible: "まだPCは接続されていません。"
+- assertNotVisible: "Fixture PC"
+- takeScreenshot: removed

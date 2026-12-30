@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "uncovered": [],
+  "maximum": {
+    "any": 0,
+    "doubleAssertion": 49,
+    "nonNull": 144,
+    "suppression": 0
+  },
+  "rules": {
+    "@typescript-eslint/no-explicit-any": 0,
+    "@typescript-eslint/no-unsafe-assignment": 41,
+    "@typescript-eslint/no-unsafe-return": 9,
+    "@typescript-eslint/no-unsafe-argument": 18,
+    "@typescript-eslint/no-unsafe-member-access": 112,
+    "@typescript-eslint/no-unsafe-call": 68,
+    "@typescript-eslint/no-unsafe-type-assertion": 222,
+    "@typescript-eslint/no-non-null-assertion": 144,
+    "@typescript-eslint/ban-ts-comment": 0
+  },
+  "projects": {
+    "apps/extension/tsconfig.json": [
+      "strict",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "apps/handoff/tsconfig.json": [
+      "strict",
+      "noFallthroughCasesInSwitch"
+    ],
+    "apps/handoff/tsconfig.web.json": [
+      "strict",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "apps/handoff/tsconfig.worker.json": [
+      "strict",
+      "exactOptionalPropertyTypes",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "apps/mobile/tsconfig.declarations.json": [
+      "strict",
+      "noUncheckedIndexedAccess",
+      "exactOptionalPropertyTypes",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride",
+      "noPropertyAccessFromIndexSignature"
+    ],
+    "apps/mobile/tsconfig.eslint.json": [
+      "strict",
+      "noUncheckedIndexedAccess",
+      "exactOptionalPropertyTypes",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride",
+      "noPropertyAccessFromIndexSignature"
+    ],
+    "apps/mobile/tsconfig.json": [
+      "strict",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "apps/mobile/tsconfig.test.json": [
+      "strict",
+      "exactOptionalPropertyTypes",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "tooling/tsconfig.build.json": [
+      "strict",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "tooling/tsconfig.declarations.json": [
+      "strict",
+      "noUncheckedIndexedAccess",
+      "exactOptionalPropertyTypes",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride",
+      "noPropertyAccessFromIndexSignature"
+    ],
+    "tooling/tsconfig.json": [
+      "strict",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ],
+    "tooling/tsconfig.test.json": [
+      "strict",
+      "noImplicitReturns",
+      "noFallthroughCasesInSwitch",
+      "noImplicitOverride"
+    ]
+  }
+}

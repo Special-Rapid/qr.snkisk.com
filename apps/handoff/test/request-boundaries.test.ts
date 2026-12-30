@@ -1,3 +1,4 @@
+import { requiredValue } from "./required-value";
 import { describe, expect, it } from "vitest";
 import { pairPath, receiverApiPath, safeEventUrl } from "../web/request-boundaries";
 import { createConfirmationPhrase } from "../src/protocol";
@@ -22,7 +23,7 @@ describe("receiver URL boundaries", () => {
     for (let byte = 0; byte < 256; byte++) {
       if ((byte & 31) >= 30) continue;
       const phrase = createConfirmationPhrase(new Uint8Array([byte, 0]));
-      const word = phrase.split('・')[0];
+      const word = requiredValue(phrase.split('・')[0]);
       counts.set(word, (counts.get(word) ?? 0) + 1);
     }
     expect(counts.size).toBe(30);

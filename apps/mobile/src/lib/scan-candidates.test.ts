@@ -15,7 +15,7 @@ test('deduplicates barcode candidates by their normalized handoff payload', () =
     { data: 'plain text', type: 'code128' },
   ]);
   assert.deepEqual(candidates.map((candidate) => candidate.data), ['https://example.com', 'plain text']);
-  assert.equal(candidates[0].id, 'barcode-1');
+  assert.equal(candidates[0]?.id, 'barcode-1');
 });
 
 test('extracts only safe URL text candidates from OCR blocks and retains fixed bounds', () => {
@@ -23,7 +23,20 @@ test('extracts only safe URL text candidates from OCR blocks and retains fixed b
     { text: '案内 example.com/path。 mail hello@example.com ftp://unsafe.example', x: 20, y: 40, width: 200, height: 36 },
   ]);
   assert.deepEqual(candidates.map((candidate) => candidate.data), ['https://example.com/path']);
-  assert.deepEqual(candidates[0].bounds, { x: 20, y: 40, width: 200, height: 36 });
+  assert.deepEqual(candidates[0]?.bounds, { x: 20, y: 40, width: 200, height: 36 });
+});
+
+test('keeps candidates without usable coordinates and accepts zero dimensions', () => {
+  const origin = { x: 0, y: 0 };
+  const size = { width: 0, height: 0 };
+  const candidates = collectBarcodeCandidates([
+    { data: 'missing', type: 'qr', bounds: { origin, size: { width: 1 } } },
+    { data: 'negative', type: 'qr', bounds: { origin: { ...origin, x: -1 }, size } },
+    { data: 'infinite', type: 'qr', bounds: { origin, size: { ...size, width: Infinity } } },
+    { data: 'nan', type: 'qr', bounds: { origin: { ...origin, y: NaN }, size } },
+    { data: 'zero', type: 'qr', bounds: { origin, size } },
+  ]);
+  assert.deepEqual(candidates.map(({ bounds }) => bounds), [null, null, null, null, { ...origin, ...size }]);
 });
 
 test('uses the normalized URL set as an order-independent live OCR stability signature', () => {

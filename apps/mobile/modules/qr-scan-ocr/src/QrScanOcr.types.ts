@@ -20,4 +20,5 @@ export type SharedImageBarcode = {
 
 export type SharedImageRecognition = OcrRecognition & {
   barcodes: SharedImageBarcode[];
+  previewUri?: string;
 };

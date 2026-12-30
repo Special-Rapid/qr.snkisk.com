@@ -1,4 +1,4 @@
-import { peerDevices, selectedPeerTargets } from '../lib/peers';
+import { selectedPeerTargets } from '../lib/peers';
 import { CameraView, type BarcodeScanningResult, type BarcodeType, useCameraPermissions } from 'expo-camera';
 import * as Clipboard from 'expo-clipboard';
 import { File } from 'expo-file-system';
@@ -7,7 +7,7 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type GestureResponderEvent, Image, Linking, Pressable, ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { consumeSharedImage, deleteSharedImage, isOcrAvailable, recognizeSharedImage, recognizeUrlText } from '../../modules/qr-scan-ocr';
+import { consumeSharedImage, deleteSharedImage, isOcrAvailable, recognizeSharedImage, recognizeUrlText, takeImageForScan, type LocalImageSelection } from '../../modules/qr-scan-ocr';
 import { canCommitDetection, nextDetectionEpoch } from '../lib/detection-coordinator';
 import { getHandoffReceipt, getMobileDevices, loadMobileIdentity, refreshMobileIdentityLabel, sendHandoff, type HandoffTarget } from '../lib/handoff';
 import { candidateSignature, collectBarcodeCandidates, collectOcrUrlCandidates, dedupeCandidates, toHttpUrl, type ScanCandidate } from '../lib/scan-candidates';
@@ -40,7 +40,13 @@ function markerPosition(candidate: ScanCandidate, frame: CapturedFrame | null, v
 }
 
 export default function ScannerScreen() {
-  const { shareToken, captureError, imageUri } = useLocalSearchParams<{ shareToken?: string; captureError?: string; imageUri?: string }>();
+  const route = useLocalSearchParams<{ captureError?: string; shareToken?: string }>();
+  const [localImage, setLocalImage] = useState<LocalImageSelection | null>(null);
+  const isIos = process.env.EXPO_OS === 'ios';
+  const captureError = process.env.EXPO_OS === 'android' ? route.captureError : undefined;
+  const shareToken = process.env.EXPO_OS === 'android' ? route.shareToken
+    : localImage?.kind === 'shared' ? localImage.token : undefined;
+  const imageUri = localImage?.kind === 'photo' ? localImage.uri : undefined;
   const { resolvedTheme, locale } = usePreferences();
   const isDark = resolvedTheme === 'dark';
   const t = useMemo(() => getStrings(locale), [locale]);
@@ -77,6 +83,7 @@ export default function ScannerScreen() {
   const scanGeneration = useRef(0);
   const pinch = useRef<{ distance: number; zoom: number } | null>(null);
   const consumedImageInput = useRef<string | null>(null);
+  const retainedShareToken = useRef<string | null>(null);
   const selectedImageUri = typeof imageUri === 'string' && imageUri.startsWith('file://') ? imageUri : '';
   const imageInputKey = typeof shareToken === 'string' && shareToken ? `share:${shareToken}` : selectedImageUri ? `selected:${selectedImageUri}` : '';
   const imageInputPending = Boolean(imageInputKey) && phase === 'ready' && sharedImageState === 'idle' && !sharedImageUri;
@@ -115,7 +122,7 @@ export default function ScannerScreen() {
         const identity = storedIdentity ? await refreshMobileIdentityLabel(storedIdentity).catch(() => storedIdentity) : null;
         if (!identity) { if (active) setPaired(false); return; }
         const selected = await selectedPeerTargets();
-        const deviceCount = selected === null ? (await getMobileDevices(identity)).deviceCount : (await peerDevices()).filter(device => selected.includes(device.id)).length;
+        const deviceCount = selected === null ? (await getMobileDevices(identity)).deviceCount : selected.length;
         if (active) setPaired(deviceCount > 0);
       } catch { if (active) setPaired(false); }
       finally { if (active) setPairingReady(true); }
@@ -151,7 +158,8 @@ export default function ScannerScreen() {
     setActionNotice(notice);
     setCameraSession((value) => value + 1);
     if (shareToken) void deleteSharedImage(shareToken);
-    if (shareToken || captureError || imageUri) router.replace('/');
+    setLocalImage(null);
+    if (!isIos && (shareToken || captureError || imageUri)) router.replace('/');
   };
   const pollHandoffReceipt = async (handoffs: HandoffTarget[], generation: number) => {
     if (generation !== scanGeneration.current) return;
@@ -220,6 +228,20 @@ export default function ScannerScreen() {
     return true;
   }, [freezePreview, candidatePickNotice]);
 
+  useFocusEffect(useCallback(() => {
+    const selected = takeImageForScan();
+    if (selected) setLocalImage(selected);
+  }, []));
+
+  useEffect(() => {
+    if (process.env.EXPO_OS !== 'ios' || typeof shareToken !== 'string' || !shareToken) return;
+    return () => {
+      if (retainedShareToken.current !== shareToken) return;
+      retainedShareToken.current = null;
+      void deleteSharedImage(shareToken);
+    };
+  }, [shareToken]);
+
   useEffect(() => {
     const token = typeof shareToken === 'string' ? shareToken : '';
     if (!imageInputKey) {
@@ -244,7 +266,6 @@ export default function ScannerScreen() {
       try {
         const uri = token ? await consumeSharedImage(token) : selectedImageUri;
         if (!active || generation !== scanGeneration.current) return;
-        setSharedImageUri(uri);
         const recognition = await recognizeSharedImage(uri);
         if (!active || generation !== scanGeneration.current) return;
         const nextCandidates = dedupeCandidates([
@@ -258,8 +279,14 @@ export default function ScannerScreen() {
           scanLocked.current = false;
           return;
         }
+        if (!recognition.previewUri) throw new Error('SHARED_IMAGE_PREVIEW_UNAVAILABLE');
+        setSharedImageUri(recognition.previewUri);
         setSharedImageState('idle');
         retainedForSelection = await beginPicker(nextCandidates, { width: recognition.width, height: recognition.height }, generation);
+        if (token && process.env.EXPO_OS === 'ios') {
+          if (!active || generation !== scanGeneration.current) retainedForSelection = false;
+          if (retainedForSelection) retainedShareToken.current = token;
+        }
       } catch {
         if (!active || generation !== scanGeneration.current) return;
         setPhase('ready');
@@ -283,7 +310,8 @@ export default function ScannerScreen() {
     acquisition.current = null;
     scanLocked.current = true;
     const nextCandidates = collectBarcodeCandidates(scans);
-    if (nextCandidates.length === 0) {
+    const candidate = nextCandidates[0];
+    if (!candidate) {
       scanLocked.current = false;
       setPhase('ready');
       return;
@@ -294,7 +322,6 @@ export default function ScannerScreen() {
     }
     await freezePreview();
     if (generation !== scanGeneration.current) return;
-    const candidate = nextCandidates[0];
     setResult(candidate);
     setPhase('result');
     setActionNotice(t.deliveryPrompt);
@@ -406,7 +433,7 @@ export default function ScannerScreen() {
   const captureFailureNotice = typeof captureError === 'string' && captureError ? captureError === 'cancelled' ? t.screenCaptureCancelled : t.screenCaptureUnavailable : '';
   if (!permission && !hasSharedImage) return <View style={styles.center}><Text style={styles.loadingText}>{t.cameraPreparing}</Text></View>;
   if (sharedImageState === 'processing' || imageInputPending) return <View style={styles.center}><Text style={styles.loadingText}>{t.sharedImageProcessing}</Text></View>;
-  if (sharedImageState === 'failed' || captureFailureNotice) return <View style={styles.center}><Text selectable style={styles.permissionTitle}>{t.sharedImageFailedTitle}</Text><Text selectable style={styles.permissionBody}>{captureFailureNotice || actionNotice}</Text><Pressable accessibilityRole="button" style={styles.primaryButton} onPress={() => scanAgain()}><Text style={styles.primaryButtonText}>{t.sharedImageUseCamera}</Text></Pressable></View>;
+  if (sharedImageState === 'failed' || captureFailureNotice) return <View style={styles.center}><Text selectable style={styles.permissionTitle}>{t.sharedImageFailedTitle}</Text><Text selectable style={styles.permissionBody}>{captureFailureNotice || actionNotice}</Text><Pressable accessibilityRole="button" style={styles.primaryButton} onPress={() => scanAgain()}><Text style={styles.primaryButtonText}>{t.sharedImageUseCamera}</Text></Pressable>{shareToken && process.env.EXPO_OS === 'ios' && <Pressable accessibilityRole="button" style={styles.permissionSecondaryButton} onPress={() => { scanAgain(); router.push('/image-scan'); }}><Text style={styles.permissionSecondaryText}>{t.imageScanEyebrow}</Text></Pressable>}</View>;
   if (!permission?.granted && !hasSharedImage) {
     const permanentlyDenied = permission ? !permission.canAskAgain : false;
     return <ScrollView contentInsetAdjustmentBehavior="automatic" contentContainerStyle={styles.permissionContainer}>
@@ -414,6 +441,7 @@ export default function ScannerScreen() {
       <Text selectable style={styles.permissionBody}>{t.cameraPurpose}</Text>
       {permanentlyDenied && <Text selectable style={styles.permissionBody}>{t.cameraSettingsHint}</Text>}
       <Pressable accessibilityRole="button" style={styles.primaryButton} onPress={permanentlyDenied ? Linking.openSettings : requestPermission}><Text style={styles.primaryButtonText}>{permanentlyDenied ? t.openSettings : t.allowCamera}</Text></Pressable>
+      {process.env.EXPO_OS === 'ios' && <Pressable accessibilityRole="button" style={styles.permissionSecondaryButton} onPress={() => router.push('/image-scan')}><Text style={styles.permissionSecondaryText}>{t.imageScanEyebrow}</Text></Pressable>}
     </ScrollView>;
   }
 
@@ -453,6 +481,7 @@ export default function ScannerScreen() {
     {['ready', 'acquiring'].includes(phase) && <View style={[styles.scanHint, { paddingBottom: Math.max(insets.bottom, 16) }]}>
       <Text style={styles.scanHintText}>{!pairingReady ? t.pcStateChecking : !cameraReady ? t.scannerResuming : phase === 'acquiring' ? t.candidateChecking : isOcrAvailable() ? t.candidatePromptQr : t.candidatePromptReady}</Text>
       {actionNotice && phase === 'ready' ? <Text selectable style={styles.scanNotice}>{actionNotice}</Text> : null}
+      {process.env.EXPO_OS === 'ios' && phase === 'ready' && <Pressable accessibilityRole="button" style={styles.scanAgain} onPress={() => router.push('/image-scan')}><Text style={styles.scanHintText}>{t.imageScanEyebrow}</Text></Pressable>}
     </View>}
     {phase === 'picking' && selectedCandidate && <View style={[styles.resultOverlay, { paddingBottom: Math.max(insets.bottom, 16) }]}><View style={styles.resultCard}>
       <View style={styles.resultHeader}><View style={styles.selectionDot} /><Text selectable style={styles.deliveryText}>{selectedCandidate.type === 'ocr' ? t.candidateKindOcr : t.candidateKindRead}</Text><Pressable accessibilityRole="button" style={styles.scanAgain} onPress={() => scanAgain()}><Text style={styles.scanAgainText}>{t.candidateRetake}</Text></Pressable></View>

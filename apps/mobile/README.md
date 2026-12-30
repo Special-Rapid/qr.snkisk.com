@@ -1,8 +1,10 @@
 # QR Scan Mobile
 
-iPhoneとAndroidで動くQR／バーコードスキャナーです。カメラ画像は端末内で解析し、URLは確認後にだけ開きます。
+A QR and barcode scanner for iPhone and Android. Camera images are analyzed on the device, and URLs open only after confirmation.
 
-## 開発
+## Development
+
+<a id="開発"></a>
 
 ```sh
 npm install
@@ -10,46 +12,54 @@ npm run check
 ./scripts/build_and_run.sh
 ```
 
-Expo Goで表示されたQRコードを読み取ると、iOS／Androidの実機で起動できます。直接起動する場合は `--ios` または `--android` を渡してください。
+Scan the displayed QR code with Expo Go to run on a physical iOS or Android device. Pass `--ios` or `--android` to launch directly.
 
-## EASビルド
+## EAS builds
 
-`eas.json` にdevelopment／preview／productionプロファイルを用意しています。Expoへログイン後、次のコマンドでビルドできます。
+<a id="easビルド"></a>
+
+Install the locked EAS CLI from `apps/mobile` before signing in to Expo. Use the local binary for the release commands.
 
 ```sh
-npx eas-cli@latest build --platform ios --profile production
-npx eas-cli@latest build --platform android --profile production
+npm --prefix release-tools ci --include=dev
+./release-tools/node_modules/.bin/eas --version
+./release-tools/node_modules/.bin/eas login
+./release-tools/node_modules/.bin/eas build --platform ios --profile production
+./release-tools/node_modules/.bin/eas build --platform android --profile production
 ```
 
-初回のEASプロジェクト初期化、Apple Developer・Google Play Consoleの資格情報、ストア提出情報はユーザー所有のアカウントで設定してください。
+Configure initial EAS project initialization, Apple Developer and Google Play Console credentials, and store submission information through user-owned accounts.
 
-### GitHub PRからのpreview build
+### Preview builds from GitHub PRs
 
-Expo GitHub Appをこのrepositoryへ接続し、base directoryを`apps/mobile`にすると、PRへ`eas-build-android:preview`を付けてAndroid internal previewを作れます。通常のpushではmobile buildを作りません。iOSまたは両方をPR labelで起動する場合は、先に各platformの成功済みEAS buildと`preview.ios.image`を用意したうえで、`eas-build-ios:preview`または`eas-build-all:preview`を使います。
+<a id="github-prからのpreview-build"></a>
 
-## 双方向端末連携
+Connect the Expo GitHub App to this repository and set the base directory to `apps/mobile`. Apply `eas-build-android:preview` to a PR to create an Android internal preview. Ordinary pushes do not create mobile builds. Before using the PR labels `eas-build-ios:preview` or `eas-build-all:preview` for iOS or both platforms, prepare a successful EAS build for each platform and `preview.ios.image`.
 
-[Issue #7](https://github.com/Special-Rapid/QRCodeExtension/issues/7)ではPC連携画面から「端末連携」を開き、Web/アプリを短期コードと双方確認で追加します。直接連携した端末だけが一覧に入り、保存した送信先へ読み取り結果を送ります。未保存時は既存v1のスマホfanoutを保持し、空の選択を保存した場合は自動送信しません。受信は前景で行い、全画面から受信bannerを開けます。背景OS通知は未実装です。
+## ESLint configuration type checking and the JS exception
 
-SecureStoreの既存identityを再利用します。新しい連携の際に発行される端末credentialは機能内の認証情報で、production secret/configurationの新設ではありません。宛先設定と不確定な送信1件のretry ID/内容をSecureStoreへ保存し、成功時に削除します。pendingの有効期限は10分、次の読取時に期限・内容を確認し、別の送信に置換します。受信内容は最大100件・10分のメモリだけです。
+<a id="eslint設定の型検査とjs例外"></a>
 
-API/schemaは追加型で旧clientの送信APIを保持します。本番migration、実機compatibility、native背景通知、store配布とserver enforced maintenance/update control planeは未確認です。Draftのlocal検証をrelease-readyと扱いません。System/Light/Dark、保存した日本語/英語とOS fallbackは既存PreferencesProviderに従い、端末画面の切替でinput/selectionを保持します。
+`eslint.config.js` remains a JavaScript editing source to retain Expo CLI's existing flat-config discovery (JS/MJS/CJS). Loading a TS config directly with the currently locked ESLint requires an additional loader or a native-TS flag. Do not mix in a TS rename that starts another setup path, or add dependencies, flags, or a generating builder.
 
-## ESLint設定の型検査とJS例外
+This config undergoes strict `checkJs` / `noEmit` checking with `tsconfig.eslint.json`. `npm run typecheck:eslint-config` checks the config alone; `npm run typecheck` checks the app and config. `npm run lint` reads the same config through the existing Expo entry point. Array order, ignores, rules, and runtime execution are preserved. JSDoc describes ESLint's actual API types and the array API of the locked Expo flat config; it does not add runtime validation for unknown data. The config is not generated: edit it directly, without regenerating MJS/CJS.
 
-`eslint.config.js` はExpo CLIの既存flat-config検出（JS/MJS/CJS）を保つためJavaScriptの編集元として残します。現在のlocked ESLintでTS設定を直接読む経路は追加loaderまたはnative TS用flagが必要です。TSへrenameして別のセットアップ経路を起動する変更は混ぜず、新しい依存・flag・生成builderも追加しません。
+`config-types/eslint-config-expo.d.ts` declares only the config array returned by the locked `eslint-config-expo/flat`, which supplies no type declarations. It uses ESLint's own config types and does not guarantee the vendor's complete internal implementation or the safety of unknown JSON.
 
-この設定を `tsconfig.eslint.json` のstrict `checkJs` / `noEmit`で型検査します。`npm run typecheck:eslint-config` が設定単体、`npm run typecheck` がappと設定の検査です。`npm run lint` は従来のExpo入口で同じ設定を読みます。配列の順序・ignore・rule・runtime実行は保持します。JSDocはESLintの実API型とlocked Expo flat-configの配列API範囲を表し、未知データのruntime validationを追加するものではありません。生成物ではないため設定自体を編集し、MJS/CJSの再生成は不要です。
+## Contract test type checking
 
-`config-types/eslint-config-expo.d.ts` は、型宣言を同梱しないlocked `eslint-config-expo/flat` が返す設定配列だけを宣言します。ESLint本体の設定型を使い、vendorの内部実装全体や未知のJSONの安全性を保証しません。
+<a id="契約テストの型検査"></a>
 
-## 契約テストの型検査
+The `test/*.test.mts` tests are included in strict checking through `tsconfig.test.json`. The Node type environment is separate from the app's Expo configuration. Paths to fixed repository files are represented as strings. Run `npm run check` with Node.js 22.18 or later. These source-contract tests are separate from acceptance checks for physical-device cameras, Share Sheet, Control Center, and Quick Settings.
 
-`test/*.test.mts` の既存3テストを `tsconfig.test.json` のstrict検査へ含めます。Node用の型環境はアプリのExpo設定から分けます。固定repoファイルを読むpathをstringで表し、既存の10回帰とassertionを保持します。Node.js 22.18以降で `npm run check` を実行してください。これらのソース契約テストは、実機のカメラ・Share Sheet・Control Center・Quick Settingsの受入確認とは別です。
+## Dependency security compatibility patches
 
+<a id="依存セキュリティ互換patch"></a>
 
-## 依存セキュリティ互換patch
+Retain SDK57's Expo Router and `query-string@7.1.3`, using the ESM default from `decode-uri-component@0.5.1` through synchronous CJS. Valid percent encoding uses the native decoder without a length limit. Recovery of malformed encoding first converts plus signs to spaces and passes the entire component upstream; malformed components longer than 65,536 characters are rejected with `URIError`. This contract applies per query value or fragment, not as an input-length limit for the entire Router.
 
-SDK57のExpo Routerと`query-string@7.1.3`を維持し、`decode-uri-component@0.5.0`のESM defaultを同期CJSから利用する。正常なpercent encodingは長さを制限せずnative decoderで処理する。不正encodingの復旧はplusを空白へ変換した後、component全体をupstreamへ渡し、65,536文字を超える不正componentは`URIError`で拒否する。これはquery値およびfragment単位の契約で、Router全体の入力長制限ではない。
+`node-forge@1.4.4` includes upstream RSA DigestInfo validation; the former 1.4.0 backport is no longer applied. The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.
 
-`node-forge@1.4.0`のRSA DigestAlgorithm厳格化、`braces@3.0.3`のcontainer深度128制限も、[hash固定patch](scripts/security-patches/README.md)で適用する。`npm ci`のpostinstallと回帰テストが必要。公式修正版がない2件のversion警告は残り、runtime修正を警告解消と混同しない。Android実機・Store配布の検証は含まない。
+## Peer devices (draft)
+
+[Issue #7](https://github.com/Special-Rapid/qr.snkisk.com/issues/7) adds device selection. With no saved selection, scans follow the original delivery path. An explicitly empty selection disables sending. The app stores selected targets and a pending retry in SecureStore. Confirmation of delivery is separate from server acceptance. This draft does not establish production migration, background delivery or device compatibility.

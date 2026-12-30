@@ -243,6 +243,8 @@ export function createSystemStyles(palette: Palette) {
     permissionBody: { color: palette.permissionBody, fontSize: 16, lineHeight: 25 },
     primaryButton: { minHeight: 52, alignItems: 'center', justifyContent: 'center', borderRadius: 13, borderCurve: 'continuous', backgroundColor: palette.primaryButton },
     primaryButtonText: { color: palette.primaryButtonText, fontSize: 16, fontWeight: '800' },
+    permissionSecondaryButton: { minHeight: 48, alignItems: 'center', justifyContent: 'center' },
+    permissionSecondaryText: { color: palette.permissionTitle, fontSize: 16, fontWeight: '700' },
     cameraTint: { ...StyleSheet.absoluteFill, backgroundColor: palette.cameraTint },
     topBar: { position: 'absolute', top: 0, left: 0, right: 0, flexDirection: 'row', alignItems: 'flex-start', justifyContent: 'space-between', paddingHorizontal: 20 },
     brand: { color: palette.brandText, fontSize: 27, fontWeight: '800', letterSpacing: -0.8, textShadowColor: 'rgba(0, 0, 0, .45)', textShadowRadius: 8 },
