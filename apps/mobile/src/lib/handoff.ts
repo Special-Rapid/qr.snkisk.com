@@ -92,6 +92,9 @@ export async function savePairedMobileIdentity(credential: PairCredential) {
 }
 
 export async function sendHandoff(data: string): Promise<HandoffReceipt> {
+  const { selectedPeerTargets, sendPeerScan } = await import('./peers');
+  const targets = await selectedPeerTargets();
+  if (targets !== null) return sendPeerScan(data, targets);
   const identity = await loadMobileIdentity();
   if (!identity) throw apiError('not_paired');
   return request('/api/v1/handoffs', {
@@ -104,11 +107,46 @@ export async function sendHandoff(data: string): Promise<HandoffReceipt> {
 export async function getHandoffReceipt(handoffs: HandoffTarget[]): Promise<HandoffReceipt> {
   const identity = await loadMobileIdentity();
   if (!identity) throw apiError('not_paired');
-  return request('/api/v1/handoffs/status', {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${identity.token}` },
-    body: { handoffs },
-  });
+  if (!handoffs.length) throw apiError('delivery_failed');
+  const legacy = handoffs.filter(item => !item.code.startsWith('peer:'));
+  const peers = handoffs.filter(item => item.code.startsWith('peer:'));
+  const statuses = new Map<HandoffTarget, 'acknowledged' | 'pending' | 'expired'>();
+
+  function collect(targets: HandoffTarget[], response: unknown) {
+    if (!response || typeof response !== 'object' || !('handoffs' in response)
+      || !Array.isArray(response.handoffs) || response.handoffs.length !== targets.length) throw apiError('delivery_failed');
+    const rows: unknown[] = response.handoffs;
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || !('code' in row) || !('eventId' in row) || !('status' in row)
+        || (row.status !== 'pending' && row.status !== 'acknowledged' && row.status !== 'expired')) throw apiError('delivery_failed');
+      // Different devices can share one event ID for a multi-target send.
+      const target = targets.find(item => item.code === row.code && item.eventId === row.eventId);
+      if (!target || statuses.has(target)) throw apiError('delivery_failed');
+      statuses.set(target, row.status);
+    }
+  }
+
+  if (legacy.length) {
+    collect(legacy, await request('/api/v1/handoffs/status', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${identity.token}` },
+      body: { handoffs: legacy },
+    }));
+  }
+  if (peers.length) {
+    const { peerRequest } = await import('./peers');
+    collect(peers, await peerRequest('handoffs/status', { handoffs: peers }, identity));
+  }
+  const acknowledged = [...statuses.values()].filter(status => status === 'acknowledged').length;
+  const expired = [...statuses.values()].filter(status => status === 'expired').length;
+  return {
+    total: handoffs.length, acknowledged, expired, pending: handoffs.length - acknowledged - expired,
+    handoffs: handoffs.map(item => {
+      const status = statuses.get(item);
+      if (!status) throw apiError('delivery_failed');
+      return { ...item, status };
+    }),
+  };
 }
 
 export async function getMobileDevices(identity: MobileIdentity) {
@@ -167,7 +205,7 @@ function writeMobileIdentity<T>(write: () => Promise<T>): Promise<T> {
   return pending;
 }
 
-function saveMobileIdentity(identity: MobileIdentity) {
+export function saveMobileIdentity(identity: MobileIdentity) {
   return writeMobileIdentity(() => SecureStore.setItemAsync(MOBILE_IDENTITY_KEY, JSON.stringify(identity)));
 }
 

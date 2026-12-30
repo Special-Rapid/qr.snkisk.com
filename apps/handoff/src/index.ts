@@ -1,3 +1,4 @@
+import { legacyPeer, peerRoom, peerAlarm, peerApi } from "./peers";
 import { DurableObject } from "cloudflare:workers";
 import { createConfirmationPhrase, createOpaqueToken, createPairCode, HANDOFF_TTL_MS, hashToken, isSafeOpenUrl, normalizePairCode, PAIR_TTL_MS, type ReceiverRole, validateLabel, validatePayload } from "./protocol";
 import { handleMobileReleaseAdmin, MOBILE_RELEASE_ADMIN_PATH, type MobileReleaseAdminEnv } from "./mobile-release-admin";
@@ -190,6 +191,11 @@ export class PairingRoom extends DurableObject<Env> {
   override async fetch(request: Request) {
     this.closeLegacyWebSockets();
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname.startsWith("/peer/")) {
+      const policy = await mobileReleaseDecision(this.env);
+      if (policy.status !== "allowed") return mobileReleaseDenial(policy);
+      return this.ctx.blockConcurrencyWhile(() => peerRoom(this.ctx, this.env, request, policy.revision));
+    }
     if (request.method === "POST" && url.pathname === "/retire-web-socket") {
       const owner = await request.json<{ id: string; code: string }>();
       return this.retireWebSocket(owner.id, owner.code);
@@ -211,6 +217,12 @@ export class PairingRoom extends DurableObject<Env> {
 
     const body = await request.json<Record<string, unknown>>().catch(() => null);
     if (!body) return json({ error: "invalid_request" }, 400);
+    if (request.method === "POST" && url.pathname === "/verified-peer-link") {
+      return this.ctx.blockConcurrencyWhile(async () => {
+        const allowed = await this.verifiedPeerLink(body);
+        return new Response(null, { status: allowed ? 204 : 409 });
+      });
+    }
     if (request.method === "POST" && url.pathname === "/create") return this.create(body);
     if (request.method === "POST" && url.pathname === "/retire-closed-pair" && pairCollectionEnabled(this.env)) {
       const { code, webId, mobileId } = body;
@@ -238,6 +250,9 @@ export class PairingRoom extends DurableObject<Env> {
   }
 
   override async alarm() {
+    if (await this.ctx.storage.get("peer-target")) {
+      return this.ctx.blockConcurrencyWhile(() => peerAlarm(this.ctx, this.env, revision => this.canDeliverHandoff(revision)));
+    }
     this.closeLegacyWebSockets();
     this.activeAlarms += 1;
     try {
@@ -610,6 +625,32 @@ export class PairingRoom extends DurableObject<Env> {
       && Object.keys(session).every(key => historicalSessionFields.has(key));
   }
 
+  // Internal only. A persisted pair may precede the final room write.
+  private async verifiedPeerLink(expected: Record<string, unknown>) {
+    if (this.pairingWrite || this.revocationWrite) return false;
+    const session = await this.ctx.storage.get<PairSession>(this.sessionKey);
+    if (!session || session.status !== "paired" || !session.web || !session.mobile
+      || typeof session.code !== "string" || normalizePairCode(session.code) !== session.code
+      || !this.ctx.id.equals(this.env.PAIR_DO.idFromName(`pair:${session.code}`))
+      || session.code !== expected['code'] || session.web.id !== expected['webId']
+      || session.mobile.id !== expected['mobileId'] || !this.hasConfirmedHistoricalLink(session)
+      || session.persistingPair || session.pairRetryCount !== undefined || session.pairRetryAt !== undefined
+      || session.revokeRequestedAt !== undefined || session.revokeRequestedBy !== undefined
+      || session.revokeRetryDelayMs !== undefined || session.revokePersisted !== undefined) return false;
+    const row = await this.env.DB.prepare(`
+      SELECT 1 AS verified FROM pairings p
+      JOIN receivers w ON w.id = p.web_receiver_id AND w.kind = 'web' AND w.revoked_at IS NULL
+      JOIN receivers m ON m.id = p.mobile_receiver_id AND m.kind = 'mobile' AND m.revoked_at IS NULL
+      WHERE p.id = ?1 AND p.revoked_at IS NULL
+        AND w.id = ?2 AND m.id = ?3 AND w.token_hash = ?4 AND m.token_hash = ?5
+        AND NOT EXISTS (SELECT 1 FROM pair_admission_slots WHERE code = p.id)
+        AND NOT EXISTS (SELECT 1 FROM pair_admission_room_initializations WHERE code = p.id)
+        AND NOT EXISTS (SELECT 1 FROM retired_pair_receipts WHERE code = p.id)
+    `).bind(session.code, session.web.id, session.mobile.id, session.web.tokenHash, session.mobile.tokenHash)
+      .first<{ verified: number }>();
+    return row?.verified === 1;
+  }
+
   private hasConfirmedHistoricalLink(session: PairSession): boolean {
     const { web, mobile } = session;
     return Number.isSafeInteger(session.expiresAt) && session.expiresAt > 0 && typeof session.phrase === "string"
@@ -971,13 +1012,23 @@ export class PairingRoom extends DurableObject<Env> {
     const policy = await mobileReleaseDecision(this.env);
     if (policy.status !== "allowed") return mobileReleaseDenial(policy);
     const now = Date.now();
-    const event = { id: crypto.randomUUID(), data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
+    const id = typeof body['requestId'] === 'string'
+      ? await hashToken(JSON.stringify([body['senderId'],body['webId'],body['requestId']]))
+      : crypto.randomUUID();
+    const event = { id, data, createdAt: now, expiresAt: now + HANDOFF_TTL_MS };
     const saved = await this.ctx.storage.transaction(async (transaction) => {
       const session = await transaction.get<PairSession>(this.sessionKey);
       if (!session || session.status !== "paired" || !session.mobile) return { error: "not_paired", status: 409 } as const;
       if (body['senderId'] !== session.mobile.id) return { error: "unauthorized", status: 401 } as const;
+      if (body['webId'] !== undefined && (session.web.id !== body['webId'] || session.revokeRequestedAt !== undefined
+        || !this.hasConfirmedHistoricalLink(session))) return {error:'pair_attempt_changed',status:409} as const;
       const current = (await transaction.get<HandoffEvent[]>(this.eventsKey)) ?? [];
       const active = current.filter((item) => item.expiresAt > now);
+      const duplicate = active.find(item => item.id === id);
+      if (duplicate) {
+        if (duplicate.data !== data) return {error:'idempotency_conflict',status:409} as const;
+        return {duplicate};
+      }
       if (active.length >= MAX_RETAINED_HANDOFFS || active.filter((item) => !item.acknowledgedAt).length >= MAX_PENDING_HANDOFFS) {
         return { error: "queue_full", status: 429 } as const;
       }
@@ -991,6 +1042,7 @@ export class PairingRoom extends DurableObject<Env> {
       return { session };
     });
     if ("error" in saved) return json({ error: saved.error }, saved.status);
+    if (saved.duplicate) return json({event:publicEvent(saved.duplicate)},200);
     const { session } = saved;
     const accepted = () => json({ event: publicEvent(event) }, 201);
     if (policy.revision !== null && !await this.canDeliverHandoff(policy.revision)) return accepted();
@@ -1554,14 +1606,15 @@ export default {
     const createRequest = request.method === "POST" && url.pathname === "/api/v1/pairs";
     let admissionEpoch: number | undefined;
     let invitationRequired = false;
-    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
+    const match = url.pathname.match(/^\/api\/v1\/pairs\/([A-Z0-9-]+)(?:\/(peer-target|peer-handoffs|claim|confirm|revoke|status|events|ws|ack|push-subscriptions|connector-link|connector-status|connector-disconnect|connector-health|connector-events|connector-ws))?$/i);
     const action = match?.[2]?.toLowerCase() ?? "";
     const mobileOperation = request.method === "GET" && url.pathname === "/api/v1/mobile/devices"
       || request.method === "POST" && (
         action === "claim" || url.pathname === "/api/v1/mobile/label"
         || url.pathname === "/api/v1/handoffs" || url.pathname === "/api/v1/handoffs/status"
       );
-    if (mobileOperation) {
+    const peerRequest = url.pathname.startsWith("/api/v2/");
+    if (mobileOperation || peerRequest || action === "peer-target" || action === "peer-handoffs") {
       const blocked = await rejectMobileRelease(env);
       if (blocked) return withCors(blocked, request);
     }
@@ -1596,7 +1649,7 @@ export default {
       }
 
       const pairAttempt = (createRequest && admissionEpoch === undefined) || match?.[2] === "claim";
-      const sendAttempt = url.pathname === "/api/v1/handoffs";
+      const sendAttempt = url.pathname === "/api/v1/handoffs" || action === "peer-handoffs" || peerRequest && url.pathname !== "/api/v2/ack";
       const subscriptionAttempt = url.pathname === "/api/v1/connector-links/claim" || match?.[2] === "push-subscriptions";
       if (pairAttempt || sendAttempt || subscriptionAttempt) {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
@@ -1611,6 +1664,19 @@ export default {
       }
     }
 
+    if (peerRequest) {
+      if (!["GET", "POST"].includes(request.method)) return json({error:"not_found"},404);
+      if (pairingCreationPaused(env) && (url.pathname === "/api/v2/device" && request.method === "POST"
+        || url.pathname.startsWith("/api/v2/invitations"))) return pairingCreationUnavailable();
+      if (request.method === "POST" && (url.pathname === "/api/v2/device" || url.pathname.startsWith("/api/v2/invitations"))) {
+        try {
+          if (await readPairInvitationRequirement(env.DB)) return pairingCreationUnavailable();
+        } catch {
+          return pairingCreationUnavailable();
+        }
+      }
+      return peerApi(request, env);
+    }
     if (request.method === "GET" && url.pathname === "/api/v1/vapid-public-key") {
       return withCors(env.VAPID_PUBLIC_KEY ? json({ publicKey: env.VAPID_PUBLIC_KEY }) : json({ error: "push_unavailable" }, 503), request);
     }
@@ -1670,6 +1736,15 @@ export default {
       if (!code) return withCors(json({ error: "invalid_code" }, 400), request);
       const action = match[2] ?? "status";
       const webToken = cookieValue(request, `qr_pair_${code}`);
+      if (action === "peer-target" || action === "peer-handoffs") {
+        if (request.method !== (action === "peer-target" ? "GET" : "POST")) return json({error:"not_found"},404);
+        const member = await webMembership(env, code, webToken);
+        if (!member || request.headers.has("authorization")) return json({error:"unauthorized"},401);
+        if (request.method === "POST" && !await consumeRate(env, "send:receiver:" + member.receiverId)) {
+          return json({error:"rate_limited"},429);
+        }
+        return legacyPeer(request, env, code, member.receiverId);
+      }
       if (env.PAIR_ADMISSION_PROTOTYPE === "true"
           && ((action === "status" && request.method === "GET") || ((action === "claim" || action === "confirm" || action === "revoke") && request.method === "POST"))) {
         try {
@@ -1811,6 +1886,11 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 function checkHandoffPostPrerequisites(request: Request, env: Env, url: URL, pair: RegExpMatchArray | null): Response | null {
+  if (url.pathname.startsWith("/api/v2/") || pair?.[2] === "peer-handoffs") {
+    if ((pair || !request.headers.has("authorization") && url.pathname !== "/api/v2/device")
+        && request.headers.get("origin") !== url.origin) return json({error:"forbidden_origin"},403);
+    return checkPairingJsonRequest(request, url);
+  }
   switch (url.pathname) {
     case "/api/v1/pairs":
       if (extensionOriginId(request)) return json({ error: "extension_pairing_removed" }, 410);

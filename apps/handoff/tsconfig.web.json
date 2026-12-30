@@ -22,6 +22,7 @@
     "outDir": "public",
     "skipLibCheck": true,
     "paths": {
+      "/peers.js": ["./web/peer-contract.d.ts"],
       "/notification-state.js": [
         "./web/notification-state.ts"
       ],

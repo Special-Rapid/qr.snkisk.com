@@ -146,3 +146,13 @@ Before switching `pair_invitation_policy.required` to 1, suspend new pairing, al
 Scanner integration uses `web/app.ts` as the app source and a narrow `web/scanner-contract.d.ts` declaration for the existing scanner module. The declaration describes the consumed API; it does not claim strict type checking of scanner internals. `build:web` regenerates the decoder from the current extension TypeScript sources before emitting the app.
 
 The page synchronizes the browser color scheme and theme color with the selected appearance, including system changes. Local result consumers may call `subscribeResults` after initialization and use its return value to unsubscribe. They receive immutable snapshots without replay. A new scan clears previous choices before decoding, even if permission is denied. No subscription sends a result automatically.
+
+## Peer delivery (draft)
+
+[Issue #7](https://github.com/Special-Rapid/qr.snkisk.com/issues/7) tracks direct device links. The sender selects individual recipients. Each target has a ten-minute queue and receipt. A partial response keeps the request ID for retry. The clients distinguish server acceptance from acknowledgement by a receiver.
+
+A peer notification opens the inbox and does not enqueue an acknowledgement for a legacy pairing. The original notification, pairing and extension controls remain available. When an existing connection owns the push endpoint, the new registration reports the conflict and leaves that subscription in place. Direct links still receive events while the page is open.
+
+A previously confirmed web and mobile pair can send in either direction while the original session and both receivers remain active. The web client uses its scoped pairing cookie for this route. Direct links use a separate browser identity. When both routes reach one phone, the web client offers the direct route once and clears the selection if the route changes. The original phone-to-browser queue retains its existing WebSocket, notification and receipt handling.
+
+Migration 0011 follows the existing ten migrations. It adds active peer relationships and protects linked phones from idle cleanup. Existing pairings are checked on demand. The managed-invitation setting blocks new direct enrollment. Mobile release controls apply to peer requests. Production migration, real notification delivery and compatibility with installed clients remain unverified.

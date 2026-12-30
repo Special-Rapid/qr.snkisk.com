@@ -592,8 +592,15 @@ describe.skipIf(env.PAIR_ADMISSION_PROTOTYPE !== 'true')('reserved pair admissio
       const confirmed = await post(`pairs/${link.code}/confirm`, { role: 'mobile', token, attemptId: link.attemptId });
       expect(confirmed.status).toBe(200);
       await expect(confirmed.json()).resolves.toMatchObject({ status: 'paired' });
+      const pair = requiredValue(await env.DB.prepare('SELECT web_receiver_id AS webId, mobile_receiver_id AS mobileId FROM pairings WHERE id=?')
+        .bind(link.code).first<{webId: string; mobileId: string}>());
+      const check = async () => env.PAIR_DO.getByName(`pair:${link.code}`).fetch('https://pair.internal/verified-peer-link', {
+        method:'POST', body:JSON.stringify({code: link.code, ...pair}),
+      });
+      expect((await check()).status).toBe(204);
       const revoked = await post(`pairs/${link.code}/revoke`, { attemptId: link.attemptId }, link.cookie);
       expect(revoked.status).toBe(200);
+      expect((await check()).status).toBe(409);
       expect(await env.DB.prepare('SELECT revoked_at FROM pairings WHERE id=?').bind(link.code).first('revoked_at')).not.toBeNull();
     }
 

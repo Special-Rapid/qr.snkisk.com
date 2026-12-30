@@ -38,6 +38,15 @@ describe("web receiver markup", () => {
     expect(app).toContain('acknowledgeEvent');
   });
 
+  it("does not enqueue a legacy acknowledgement for a peer notification", async () => {
+    const box = await receiver();
+    const payload = { code: "PEER", eventId: "second", type: "handoff" };
+    await box.dispatch("push", { data: { json: () => payload } });
+    expect(box.notifications.size).toBe(1);
+    expect(box.requests).toHaveLength(0);
+    expect(box.entries.size).toBe(0);
+  });
+
   it("uses the handoff event id to replace, not re-alert, a redelivered web Push", async () => {
     const box = await receiver();
     await box.push();

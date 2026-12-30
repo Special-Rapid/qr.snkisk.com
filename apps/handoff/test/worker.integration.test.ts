@@ -9,6 +9,7 @@ const connectorDisabled = env.CONNECTOR_RUNTIME_V2 === 'disabled';
 const creationPaused = env.PAIR_CREATION_PAUSED === 'true';
 
 const schema = `
+  CREATE TABLE IF NOT EXISTS peer_links (id TEXT PRIMARY KEY, first_id TEXT NOT NULL, second_id TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receivers (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS pairings (id TEXT PRIMARY KEY, web_receiver_id TEXT NOT NULL, mobile_receiver_id TEXT NOT NULL, created_at INTEGER NOT NULL, revoked_at INTEGER);
   CREATE TABLE IF NOT EXISTS receiver_connectors (id TEXT PRIMARY KEY, receiver_id TEXT NOT NULL, token_hash TEXT NOT NULL, extension_id TEXT NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, revoked_at INTEGER);
@@ -30,7 +31,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   await env.DB.exec(schema);
-  await env.DB.exec('DELETE FROM web_socket_leases; DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
+  await env.DB.exec('DELETE FROM peer_links; DELETE FROM web_socket_leases; DELETE FROM connector_link_tokens; DELETE FROM receiver_delivery_channels; DELETE FROM receiver_connectors; DELETE FROM pairings; DELETE FROM receivers; DELETE FROM mobile_enrollment_retention;');
   for (const key of ['rate:unknown', 'rate:send:ip:unknown', 'rate:subscription:ip:unknown', `rate:web-socket:source:${await hashToken('unknown')}`]) {
     const limiter = env.PAIR_DO.getByName(key);
     await runInDurableObject(limiter, async (_room, state) => {
@@ -1562,4 +1563,95 @@ describe('handoff Worker integration', () => {
     const oldExtensionPairing = await api('/api/v1/pairs', { method: 'POST', body: JSON.stringify({ receiver: 'extension' }), headers: { 'content-type': 'application/json', origin: `chrome-extension://${extensionId}` } });
     expect(oldExtensionPairing.status).toBe(410);
   });
+});
+
+it.skipIf(creationPaused)('derives reverse delivery only from a settled, mutually confirmed generation', async () => {
+  await env.DB.exec('CREATE TABLE IF NOT EXISTS pair_admission_slots (code TEXT PRIMARY KEY)');
+  const browser = await api('/api/v1/pairs', {method:'POST',body:'{}'});
+  const cookie = requiredValue(browser.headers.get('set-cookie'));
+  const {code, receiverId: webId} = await browser.json<{code:string;receiverId:string}>();
+  const claim = await api(`/api/v1/pairs/${code}/claim`, {method:'POST',body:'{}'});
+  const {token, receiverId: mobileId} = await claim.json<{token:string;receiverId:string}>();
+  const room = env.PAIR_DO.getByName(`pair:${code}`);
+  const check = async (web = webId, mobile = mobileId) => (await room.fetch('https://pair.internal/verified-peer-link', {
+    method:'POST',body:JSON.stringify({code,webId:web,mobileId:mobile}),
+  })).status;
+  const confirm = (role: 'web' | 'mobile') => api(`/api/v1/pairs/${code}/confirm`, {
+    method: 'POST', headers: role === 'web' ? {cookie} : {}, body: JSON.stringify({role,token}),
+  });
+  expect(await check()).toBe(409);
+  expect((await confirm('web')).status).toBe(200);
+  expect(await check()).toBe(409);
+  await expect((await confirm('mobile')).json()).resolves.toMatchObject({status:'paired'});
+  expect(await check()).toBe(204);
+  expect(await check('different')).toBe(409);
+  expect(await check(webId,'different')).toBe(409);
+  const original = await runInDurableObject(room, async (_, state) =>
+    requiredValue(await state.storage.get<Record<string, unknown>>('pair-session')));
+  const replace = async (fields: Record<string, unknown>) => runInDurableObject(room, async (_, state) => {
+    await state.storage.put('pair-session', {...original, ...fields});
+  });
+  await replace({expiresAt:1});
+  expect(await check()).toBe(204);
+  for (const fields of [{persistingPair:true},{pairRetryAt:100},{revokeRequestedAt:100},{status:'revoked'}]) {
+    await replace(fields);
+    expect(await check()).toBe(409);
+  }
+  for (const role of ['web','mobile']) {
+    const endpoint = original[role];
+    if (!endpoint || typeof endpoint !== 'object') throw new Error('Missing endpoint');
+    await replace({[role]:{...endpoint,confirmed:false}});
+    expect(await check()).toBe(409);
+  }
+  await replace({});
+  for (const table of ['pair_admission_slots','pair_admission_room_initializations']) {
+    await env.DB.prepare(`INSERT INTO ${table} (code) VALUES (?)`).bind(code).run();
+    expect(await check()).toBe(409);
+    await env.DB.prepare(`DELETE FROM ${table} WHERE code=?`).bind(code).run();
+  }
+  expect(await check()).toBe(204);
+  await env.DB.prepare('UPDATE pairings SET revoked_at=? WHERE id=?').bind(Date.now(),code).run();
+  expect(await check()).toBe(409);
+});
+
+it.skipIf(creationPaused)('delivers from the original browser to its confirmed phone without copying credentials', async () => {
+  await env.DB.exec('CREATE TABLE IF NOT EXISTS pair_admission_slots (code TEXT PRIMARY KEY)');
+  const browser=await api('/api/v1/pairs',{method:'POST',body:'{}'});
+  const cookie=requiredValue(browser.headers.get('set-cookie')?.split(';')[0]);
+  const {code,receiverId:webId}=await browser.json<{code:string;receiverId:string}>();
+  const path='/api/v1/pairs/'+code;
+  const claim=await api(path+'/claim',{method:'POST',body:'{}'});
+  const {token,receiverId:targetId}=await claim.json<{token:string;receiverId:string}>();
+  const authorization='Bearer '+token;
+  const read=()=>api(path+'/peer-target',{headers:{cookie}});
+  const requestId=crypto.randomUUID();
+  const send=(extra:Record<string,string>={},origin='https://qr.test')=>api(path+'/peer-handoffs',{
+    method:'POST',headers:{cookie,origin},body:JSON.stringify({webId,targetId,requestId,data:'synthetic',...extra}),
+  });
+  const events=async ()=>(await api('/api/v2/events',{headers:{authorization}})).json<{events:{id:string}[]}>();
+  const ack=(eventId:string)=>api('/api/v2/ack',{method:'POST',headers:{authorization},body:JSON.stringify({eventId})});
+  await api(path+'/confirm',{method:'POST',headers:{cookie},body:'{}'});
+  expect((await send()).status).toBe(401);
+  await api(path+'/confirm',{method:'POST',body:JSON.stringify({role:'mobile',token})});
+  expect(await (await read()).json()).toMatchObject({webId,target:{id:targetId,linkId:code,transport:'legacy'}});
+  expect((await api(path+'/peer-target')).status).toBe(401);
+  expect((await api('/api/v2/device',{headers:{cookie}})).status).toBe(401);
+  expect((await send({},'https://other.test')).status).toBe(403);
+  expect((await send({webId:'different'})).status).toBe(400);
+  expect((await send({targetId:'different'})).status).toBe(400);
+  expect((await events()).events).toEqual([]);
+  for (let index=0;index<2;index++) expect((await send()).status).toBe(202);
+  expect((await send({data:'changed'})).status).toBe(409);
+  const id=webId+':'+requestId;
+  expect((await events()).events).toMatchObject([{id,senderId:webId,linkId:code,data:'synthetic'}]);
+  expect((await ack(id)).status).toBe(200);
+  expect((await send()).status).toBe(202);
+  expect((await events()).events).toEqual([]);
+  const next=crypto.randomUUID();
+  expect((await send({requestId:next})).status).toBe(202);
+  expect((await api(path+'/revoke',{method:'POST',headers:{cookie},body:'{}'})).status).toBe(200);
+  expect((await read()).status).toBe(401);
+  expect((await send()).status).toBe(401);
+  expect((await events()).events).toEqual([]);
+  expect((await ack(webId+':'+next)).status).toBe(409);
 });

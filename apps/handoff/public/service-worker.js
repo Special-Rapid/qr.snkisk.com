@@ -32,7 +32,7 @@ self.addEventListener("push", (event) => {
             renotify: false,
             data: { inbox: "/", code, eventId }
         });
-        if (code && eventId)
+        if (code && code !== "PEER" && eventId)
             await queueAckWork(() => queueAndDrainAck(code, eventId, data?.['expiresAt']));
     })());
 });

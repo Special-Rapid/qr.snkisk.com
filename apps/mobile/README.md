@@ -59,3 +59,7 @@ The `test/*.test.mts` tests are included in strict checking through `tsconfig.te
 Retain SDK57's Expo Router and `query-string@7.1.3`, using the ESM default from `decode-uri-component@0.5.1` through synchronous CJS. Valid percent encoding uses the native decoder without a length limit. Recovery of malformed encoding first converts plus signs to spaces and passes the entire component upstream; malformed components longer than 65,536 characters are rejected with `URIError`. This contract applies per query value or fragment, not as an input-length limit for the entire Router.
 
 `node-forge@1.4.4` includes upstream RSA DigestInfo validation; the former 1.4.0 backport is no longer applied. The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.
+
+## Peer devices (draft)
+
+[Issue #7](https://github.com/Special-Rapid/qr.snkisk.com/issues/7) adds device selection. With no saved selection, scans follow the original delivery path. An explicitly empty selection disables sending. The app stores selected targets and a pending retry in SecureStore. Confirmation of delivery is separate from server acceptance. This draft does not establish production migration, background delivery or device compatibility.

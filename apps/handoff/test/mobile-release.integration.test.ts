@@ -61,6 +61,10 @@ it.skipIf(env.MOBILE_RELEASE_CONTROL_ENABLED !== "true")("pauses phone operation
   await expect(status.json()).resolves.toEqual({ status: "mobile_maintenance", revision: 1 });
   const bearer = { authorization: `Bearer ${mobileToken}` };
   const denied = [
+    SELF.fetch("https://qr.test/api/v2/events",{headers:bearer}),
+    SELF.fetch("https://qr.test/api/v2/handoffs",{method:"POST",headers:bearer,body:"{}"}),
+    request(`pairs/${legacy}/peer-target`),
+    request(`pairs/${legacy}/peer-handoffs`,{},{}),
     request("mobile/devices", bearer),
     request("mobile/label", bearer, { label: "Different" }),
     request("handoffs", bearer, { data: "https://example.test/" }),
