@@ -61,10 +61,25 @@ try {
     const page = await context.newPage();
     await page.goto(new URL("/popup.html", url).href);
     const file = page.locator("#image-file");
+    for (const key of ["Enter", "Space"]) {
+      await page.locator('#scan-page[aria-busy="false"]').waitFor();
+      const scan = page.locator("#scan-page");
+      await scan.focus();
+      await page.keyboard.press("Tab");
+      assert.ok(await file.evaluate((element) => element === document.activeElement));
+      assert.equal(await page.locator('label[for="image-file"]').evaluate((label) => getComputedStyle(label).outlineStyle), "solid");
+      const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.keyboard.press(key)]);
+      await chooser.setFiles([]);
+      await page.keyboard.press("Shift+Tab");
+      assert.ok(await scan.evaluate((element) => element === document.activeElement));
+      await page.reload();
+    }
+    await page.locator('#scan-page[aria-busy="false"]').waitFor();
     const qr = await QRCode.toDataURL(value, { errorCorrectionLevel: "H", margin: 5, width: 900 });
     const encoded = qr.split(",")[1];
     if (!encoded) throw new Error("Missing QR fixture data");
-    await file.setInputFiles({ name: "synthetic.png", mimeType: "image/png", buffer: Buffer.from(encoded, "base64") });
+    const [picker] = await Promise.all([page.waitForEvent("filechooser"), file.click()]);
+    await picker.setFiles({ name: "synthetic.png", mimeType: "image/png", buffer: Buffer.from(encoded, "base64") });
     await page.locator("#result-list").getByText(value, { exact: true }).waitFor();
     assert.equal(await page.locator("#result-list a").count(), 0);
     await page.screenshot({ path: join(output, "decoded.png"), fullPage: true });
