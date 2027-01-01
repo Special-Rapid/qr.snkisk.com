@@ -1,9 +1,12 @@
+import { createScanner } from "/scanner.js";
 import { isCanonicalPairCode, pairPath, receiverApiPath, safeEventUrl } from "/request-boundaries.js";
 import { notificationPermissionState } from "/notification-state.js";
 const key = "qr-scan-web-receiver";
 const preferencesKey = "qr-scan-web-receiver-preferences";
 const messages = {
     ja: {
+        scanCopyPending: "コピーしています…",
+        navScan: "読み取る", scanTitle: "QRコードを読み取る", scanPrivacy: "画像と映像はこの端末内で読み取ります。結果は自動送信しません。", scanPreview: "カメラプレビュー", scanStart: "カメラで読み取る", scanStop: "停止", scanImage: "画像を選ぶ", scanPending: "カメラの許可を待っています…", scanReading: "読み取り中…", scanImagePending: "画像を読み取っています…", scanFound: "読み取りました。次のコードはカメラを再開するか画像を選んでください。", scanEmpty: "QRコードが見つかりません。コード全体が写った画像を選んでください。", scanDenied: "カメラが許可されませんでした。ブラウザ設定で許可するか画像を選んでください。", scanUnavailable: "カメラを使用できません。画像を選んで読み取れます。", scanFailure: "読み取れませんでした。別の画像またはカメラで試してください。", scanStopped: "読み取りを停止しました。", scanCopyFailed: "コピーできませんでした。結果の文字列を選択してコピーしてください。", scanImageSize: "20MB以下の画像を選んでください。",
         pairInvitationTitle: "新しいPCへの招待", pairInvitationBody: "管理者から受け取った招待コードを入力してください。", pairInvitationLabel: "招待コード", pairInvitationContinue: "続ける", pairInvitationInvalid: "招待コードを確認できませんでした。新しい招待が必要な場合は管理者に連絡してください。",
         navInbox: "受信箱", navDevices: "デバイス", navSettings: "設定", navMenu: "メインメニュー", railNote: "スマホで読み取った内容を、このPCで安全に開けます。", progressLabel: "セットアップの進行状況", notificationForeground: "スマホから新しい読み取り結果が届きました。",
         setupEyebrow: "PCを準備する", setupTitle: "このPCをセットアップ", setupBody: "スマホで読み取ったリンクや文字列を、このPCで受け取れます。", setupCardKicker: "最初のステップ", setupCardTitle: "スマホを連携する", setupCardBody: "PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。", setupStart: "スマホを連携する", pairPreparing: "連携コードを準備しています…", pairVerificationTitle: "連携の確認", pairVerificationBody: "確認を完了すると、連携コードを作成します。", pairVerificationCancel: "キャンセル", pairVerificationFailed: "連携の確認を完了できませんでした。もう一度試してください。", pairSaveFailed: "新しい連携コードを保存できませんでした。もう一度試してください。", stepPrepare: "PCを準備", stepCode: "コード入力", stepConfirm: "両方で確認", stepReady: "受信開始",
@@ -14,6 +17,8 @@ const messages = {
         genericError: "通信に失敗しました。", rateLimited: "試行回数が多すぎます。少し待ってから試してください。", expired: "連携コードの有効期限が切れました。", unauthorized: "連携情報を確認できませんでした。", alreadyClaimed: "このコードは別のスマホで入力済みです。", invalidSubscription: "このブラウザでは通知を登録できませんでした。", linkExpired: "Chrome拡張の接続時間が切れました。もう一度試してください。", connectorFailure: "Chrome拡張を接続できませんでした。拡張を再読み込みしてから、もう一度接続してください。"
     },
     en: {
+        scanCopyPending: "Copying…",
+        navScan: "Scan", scanTitle: "Scan a QR code", scanPrivacy: "Images and video are decoded on this device. Results are not sent automatically.", scanPreview: "Camera preview", scanStart: "Scan with camera", scanStop: "Stop", scanImage: "Choose image", scanPending: "Waiting for camera permission…", scanReading: "Scanning…", scanImagePending: "Reading image…", scanFound: "Decoded. Restart the camera or choose an image for the next code.", scanEmpty: "No QR code found. Choose an image showing the whole code.", scanDenied: "Camera permission was denied. Allow it in browser settings or choose an image.", scanUnavailable: "Camera unavailable. Choose an image to scan instead.", scanFailure: "Could not decode. Try another image or the camera.", scanStopped: "Scanning stopped.", scanCopyFailed: "Could not copy. Select the result text and copy it.", scanImageSize: "Choose an image no larger than 20 MB.",
         pairInvitationTitle: "Invitation for a new PC", pairInvitationBody: "Enter the invitation code you received from your administrator.", pairInvitationLabel: "Invitation code", pairInvitationContinue: "Continue", pairInvitationInvalid: "Could not verify the invitation. Contact your administrator if you need a new one.",
         navInbox: "Inbox", navDevices: "Devices", navSettings: "Settings", navMenu: "Main menu", railNote: "Open content scanned on your phone safely on this PC.", progressLabel: "Setup progress", notificationForeground: "A new scan result arrived from your phone.",
         setupEyebrow: "Prepare this PC", setupTitle: "Set up this PC", setupBody: "Receive links and text scanned on your phone here.", setupCardKicker: "First step", setupCardTitle: "Link your phone", setupCardBody: "Enter the code shown here in the phone app, then confirm it on both screens.", setupStart: "Link your phone", pairPreparing: "Preparing link code…", pairVerificationTitle: "Confirm pairing", pairVerificationBody: "Complete the check to create a pairing code.", pairVerificationCancel: "Cancel", pairVerificationFailed: "The check could not be completed. Please try again.", pairSaveFailed: "Could not save the new link code. Please try again.", stepPrepare: "Prepare PC", stepCode: "Enter code", stepConfirm: "Confirm both", stepReady: "Start receiving",
@@ -55,12 +60,15 @@ window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () 
     applyPreferences(); });
 window.addEventListener("message", receiveExtensionBridge);
 window.postMessage({ source: "qr-scan-web", type: "page-ready" }, location.origin);
+const scanner = createScanner({ t });
 applyPreferences();
 if (state.credential)
     resumePairing();
 else
     renderUnpaired();
 function showView(name) {
+    if (name !== "scan")
+        scanner.stop();
     state.activeView = name;
     document.querySelectorAll(".view").forEach((view) => { view.hidden = view.id !== `${name}-view`; });
     document.querySelectorAll(".nav-item").forEach((button) => {
@@ -69,12 +77,25 @@ function showView(name) {
         button.setAttribute("aria-current", active ? "page" : "false");
     });
 }
-function applyPreferences() {
+function setAppearanceMeta(name, content) {
+    const meta = document.head.querySelector(`meta[name="${name}"]`) ?? document.createElement("meta");
+    meta.name = name;
+    meta.content = content;
+    if (!meta.isConnected)
+        document.head.append(meta);
+}
+function applyAppearance(preference) {
     const systemDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const theme = state.preferences.theme === "system" ? (systemDark ? "dark" : "light") : state.preferences.theme;
+    const theme = preference === "system" ? (systemDark ? "dark" : "light") : preference;
     document.documentElement.dataset['theme'] = theme;
+    setAppearanceMeta("color-scheme", theme);
+    const canvas = getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim();
+    if (canvas)
+        setAppearanceMeta("theme-color", canvas);
+}
+function applyPreferences() {
     document.documentElement.lang = state.preferences.locale;
-    document.querySelector('meta[name="color-scheme"]').content = theme;
+    applyAppearance(state.preferences.theme);
     document.querySelectorAll("[data-i18n]").forEach((element) => { element.textContent = t(element.dataset['i18n'] ?? ""); });
     document.querySelectorAll("[data-i18n-aria]").forEach((element) => { element.setAttribute("aria-label", t(element.dataset['i18nAria'] ?? "")); });
     document.querySelectorAll("[data-theme-choice]").forEach((button) => {
@@ -101,6 +122,7 @@ function applyPreferences() {
     renderPairingPending();
     renderNotificationControls();
     state.events.forEach((event) => refreshEventCopy(event));
+    scanner.refresh();
 }
 function updatePreferences(next) {
     state.preferences = { ...state.preferences, ...next };

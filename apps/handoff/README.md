@@ -132,3 +132,17 @@ Apply migration 0010 before deploying the Worker that reads the new policy. The 
 Protect `/api/admin/pair-invitations` with the same Cloudflare Access operator settings as the mobile policy console, leaving public pairing and the inbox outside that application. Confirm the application covers the invitation path, verify the allowed operator and rejected unauthenticated request, and issue a test invitation while enforcement remains off.
 
 Before switching `pair_invitation_policy.required` to 1, suspend new pairing, allow outstanding reservations to settle, and verify the bounded admission path is active. The required-mode D1 triggers reject reservations without available invitations and reject newly established pairs without the exact invited reservation. Check a normal invitation, expiry, duplicate use, and an already-established pair before resuming general issuance. If the invitation workflow fails, keep new pairing paused until the cause is resolved.
+
+## WebのQR読み取り
+
+[Issue #6](https://github.com/Special-Rapid/qr.snkisk.com/issues/6)の「読み取る」画面は連携なしでも使えます。カメラはHTTPS/localhostとブラウザ許可が必要で、非対応・拒否・カメラなしの場合は画像選択を使います。映像・画像を送信せず、結果はコピーまたはHTTP(S)リンクを明示して開きます。結果後は停止し、次の読取を再開します。離脱・非表示・停止中に解決した権限要求の映像も解放します。
+
+`public/scan-decoder.js`は拡張と同じjsQRデコーダーを同梱した生成済みコードです。rootの依存を用意して`node apps/handoff/scripts/build-scanner.mjs`で再生成します。実カメラ、Safari/Firefoxの実機は未検証です。
+
+映像領域の`--camera-canvas`は映像未到着時の黒背景を定義する共通tokenです。
+
+同梱jsQRの著作権・Apache-2.0本文は`public/jsqr-LICENSE.txt`に保持し、再生成時にコピーします。
+
+Scanner integration uses `web/app.ts` as the app source and a narrow `web/scanner-contract.d.ts` declaration for the existing scanner module. The declaration describes the consumed API; it does not claim strict type checking of scanner internals. `build:web` regenerates the decoder from the current extension TypeScript sources before emitting the app.
+
+The page synchronizes the browser color scheme and theme color with the selected appearance, including system changes. Local result consumers may call `subscribeResults` after initialization and use its return value to unsubscribe. They receive immutable snapshots without replay. A new scan clears previous choices before decoding, even if permission is denied. No subscription sends a result automatically.
