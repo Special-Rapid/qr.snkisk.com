@@ -37,7 +37,8 @@
               <p class="card-kicker" data-i18n="setupCardKicker">最初のステップ</p>
               <h2 data-i18n="setupCardTitle">スマホを連携する</h2>
               <p data-i18n="setupCardBody">PCに表示するコードをスマホアプリへ入力し、両方の画面で確認します。</p>
-              <button id="start-pairing" class="primary-button" type="button" aria-describedby="inbox-description" data-i18n="setupStart">スマホを連携する</button>
+              <p id="app-availability" data-i18n="appAvailability">スマホアプリはまだ配布していません。お持ちでない方は配布開始までお待ちください。</p>
+              <button id="start-pairing" class="primary-button" type="button" aria-describedby="inbox-description app-availability" data-i18n="setupStart">スマホを連携する</button>
             </div>
           </section>
 
@@ -129,6 +130,6 @@
       <div id="pairing-proof-widget"></div>
       <button id="pairing-proof-cancel" class="quiet-button" type="button" data-i18n="pairVerificationCancel" autofocus>キャンセル</button>
     </dialog>
-    <script type="module" src="/app.js?v=pairing-invitation"></script>
+    <script type="module" src="/app.js?v=app-availability"></script>
   </body>
 </html>
