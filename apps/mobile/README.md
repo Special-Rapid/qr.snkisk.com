@@ -58,4 +58,15 @@ The `test/*.test.mts` tests are included in strict checking through `tsconfig.te
 
 Retain SDK57's Expo Router and `query-string@7.1.3`, using the ESM default from `decode-uri-component@0.5.1` through synchronous CJS. Valid percent encoding uses the native decoder without a length limit. Recovery of malformed encoding first converts plus signs to spaces and passes the entire component upstream; malformed components longer than 65,536 characters are rejected with `URIError`. This contract applies per query value or fragment, not as an input-length limit for the entire Router.
 
-`node-forge@1.4.4` includes upstream RSA DigestInfo validation; the former 1.4.0 backport is no longer applied. The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.
+The mobile app and EAS CLI resolve their certificate libraries from separate lockfiles. Each uses upstream `node-forge` for signature validation. The former 1.4.0 backport is no longer applied.
+
+From `apps/mobile`, install both dependency trees and run the certificate checks independently. They generate temporary keys in memory and use synthetic data. No Expo login, production key or store submission is required.
+
+```sh
+npm ci
+node --test --test-name-pattern='Expo certificate and CSR' test/rsa-digest-security.test.mts
+npm --prefix release-tools ci --include=dev
+npm --prefix release-tools test
+```
+
+The `braces@3.0.3` container-depth limit remains a [hash-pinned patch](scripts/security-patches/README.md). Run `npm ci` with its postinstall and the regression tests. GitHub advisory and alert status must be checked separately from runtime behavior. Android device and store distribution are not verified here.
