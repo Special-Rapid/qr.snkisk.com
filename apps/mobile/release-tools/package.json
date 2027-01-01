@@ -2,7 +2,7 @@
   "name": "qr-mobile-release-tools",
   "private": true,
   "scripts": {
-    "postinstall": "node patch-eas-tar.cjs && node patch-eas-project-config.cjs",
+    "postinstall": "node ../scripts/patch-dependency-security.mts --release-tools && node patch-eas-tar.cjs && node patch-eas-project-config.cjs",
     "test": "node --test"
   },
   "devDependencies": {

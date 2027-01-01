@@ -20,6 +20,8 @@ Scan the displayed QR code with Expo Go to run on a physical iOS or Android devi
 
 Install the locked EAS CLI from `apps/mobile` before signing in to Expo. Use the local binary for the release commands.
 
+Run the install in the repository checkout with lifecycle scripts enabled. The release tools use the shared [braces manifest](scripts/security-patches/braces.json) to apply the same container depth limit to their own copy. No mobile install is needed. Run `npm --prefix release-tools test` to check the installed files and ordinary glob matching. The patch does not change the package version or clear advisory alerts.
+
 ```sh
 npm --prefix release-tools ci --include=dev
 ./release-tools/node_modules/.bin/eas --version
