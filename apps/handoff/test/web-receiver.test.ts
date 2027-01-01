@@ -3,6 +3,16 @@ import { describe, expect, it } from "vitest";
 import type { NotificationFixture, WorkerFixtureEvent, WorkerFixtureHandler, WorkerFixtureScope } from "./web-receiver-fixtures.d.ts";
 
 describe("web receiver markup", () => {
+  it("describes mobile availability before pairing in both languages", async () => {
+    const html = await SELF.fetch("https://qr.test/").then(response => response.text());
+    const app = await SELF.fetch("https://qr.test/app.js").then(response => response.text());
+    const setup = html.slice(html.indexOf('id="unpaired-panel"'), html.indexOf('id="pairing-panel"'));
+    expect(setup).toContain('id="app-availability" data-i18n="appAvailability">スマホアプリはまだ配布していません。お持ちでない方は配布開始までお待ちください。</p>');
+    expect(setup).toMatch(/id="app-availability"[\s\S]+id="start-pairing"[^>]+aria-describedby="inbox-description app-availability"/);
+    expect(app).toContain("スマホアプリはまだ配布していません。お持ちでない方は配布開始までお待ちください。");
+    expect(app).toContain("The mobile app is not yet available. If you don’t have it, please wait for its release.");
+  });
+
   it("contains every direct id selector used by the pairing renderer", async () => {
     const [html, app] = await Promise.all([
       SELF.fetch("https://qr.test/").then((response) => response.text()),
