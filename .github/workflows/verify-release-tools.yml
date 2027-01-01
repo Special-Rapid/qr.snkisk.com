@@ -5,10 +5,14 @@ on:
     branches: [main]
     paths:
       - 'apps/mobile/release-tools/**'
+      - 'apps/mobile/scripts/patch-dependency-security.mts'
+      - 'apps/mobile/scripts/security-patches/braces.json'
       - '.github/workflows/verify-release-tools.yml'
   pull_request:
     paths:
       - 'apps/mobile/release-tools/**'
+      - 'apps/mobile/scripts/patch-dependency-security.mts'
+      - 'apps/mobile/scripts/security-patches/braces.json'
       - '.github/workflows/verify-release-tools.yml'
 
 permissions:
